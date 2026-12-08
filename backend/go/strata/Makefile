@@ -39,8 +39,8 @@ GOCMD=go
 # strata-inkling (file strata-inkling-...), with the pins STRATA_INKLING_TAG_<pkg>,
 # STRATA_INKLING_VERSION_<pkg> and STRATA_INKLING_SHA256_<pkg>.
 # ---------------------------------------------------------------------------
-STRATA_VERSION?=v0.2.27
-STRATA_COMMIT?=117c554a849ee34b46be7055de552d32fb1aa2b1
+STRATA_VERSION?=v0.2.29
+STRATA_COMMIT?=3f72fa282604d2405e00a73c928c5076bc0c0df0
 
 # Qwen engine
 STRATA_ENGINE_TAG_linux_x86_64_cuda_cuda12?=v0.2.25
