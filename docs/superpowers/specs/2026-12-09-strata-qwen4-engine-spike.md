@@ -27,13 +27,13 @@ Niko1221/Strata repo and its v0.2.29 release asset list (read through the GitHub
   `Makefile:216` builds with `CGO_ENABLED=0`; the engine cannot be CGO-linked.
 - The Qwen path passes the file options straight to engine flags:
   `options.go:92-98` (`native`, `ple_gguf`, `expert_profile`, `mtp`, ...) and
-  `options.go:107-125` (`engineArgs`). `pack_tool:tokenizer` drops `--pack`
+  `options.go:102-125` (`engineArgs`). `pack_tool:tokenizer` drops `--pack`
   (`options.go:194-202`, `noPackFlag` at `:74-76`). The Qwen3.6-35B-A3B gallery entry uses
   that mode (`gallery/models/index.yaml:2153`, `backend: strata`).
-- `family` is a switch at `options.go:252-264`: `qwen` (default), `hy4`, `inkling`;
+- `family` is a switch at `options.go:253-264`: `qwen` (default), `hy4`, `inkling`;
   `deepseek41` is refused. Each non-Qwen family returns early into its own parser
-  (`options.go:277-282`: `parseHy4`, `parseInkling`) and its own arg builder
-  (`options.go:107-112`).
+  (`options.go:280-283`: `parseHy4`, `parseInkling`) and its own arg builder
+  (`options.go:102-108`).
 - `family` also reaches the Python helper: `tokenizer.go:112-128` appends it as argv[3]
   only for deepseek41, hy4 and inkling; `tokenizer_helper.py:107-150` loads
   `frontend.use_family(...)` per family. `strata.go:125` passes `c.family` in;
@@ -73,7 +73,7 @@ Niko1221/Strata repo and its v0.2.29 release asset list (read through the GitHub
 
 - 18 entries `qwen4-35b-a3b-*` (`gallery/models/index.yaml:108791-109502+`): every
   `backend:` in that range is `llama-cpp`, files under `llama-cpp/models/...`, options
-  `use_jinja:true`, `spec_type:draft-mtp` (`:108830` area). Strata entries
+  `use_jinja:true`, `spec_type:draft-mtp` . Strata entries
   (`qwen3.8-flash-next-*`, `swift-1.5-*`, `qwen3.6-35b-a3b-*-strata`) use
   `backend: strata` and `strata/models/...`.
 - #13764 adds two more llama-cpp entries (`qwen4-35b-a3b-iq4-xs`, `-iq3-xxs`), same shape.
@@ -85,7 +85,7 @@ Niko1221/Strata repo and its v0.2.29 release asset list (read through the GitHub
 
 | Option | Fits? | Why |
 |---|---|---|
-| (a) new `family:qwen4` | yes, for step 2 | The repo's own pattern: `options.go:252`, one parser, one args builder, helper argv. |
+| (a) new `family:qwen4` | yes, for step 2 | The repo's own pattern: `options.go:253`, one parser, one args builder, helper argv. |
 | (b) new engine program / variant | yes, together with (a) | hy4 and inkling each ship a separate program and pin set (`Makefile`, `package.sh`, `bump_strata.sh:60`). q4-lite is exactly that. |
 | (c) two backends | no | Duplicates the image, the pin bot and the tokenizer helper for one family. hy4 and inkling were not split either. |
 | (d) selectable `engine_path` | already exists | `engine_path` is honoured today (`options.go:265-276`); fine for testing, wrong as the product path (no image, no pins). |
