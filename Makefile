@@ -1889,7 +1889,7 @@ test-ui-coverage-check: test-ui-coverage
 ## kit ratchet, the colour ratchet, the page width gate, the host UI unit tests, the UI unit tests of every add-on and
 ## the locale completeness ratchet. Run `npm ci` in core/http/react-ui first.
 test-ui-unit:
-	@cd core/http/react-ui && out=$$(npx eslint --quiet -f unix . 2>&1 | head -c 3000 | sed ':a;N;$$!ba;s/\n/%0A/g'); echo "::error title=eslint::$$out"; exit 3
+	@cd core/http/react-ui && out=$$(npx eslint --quiet . 2>&1 | head -c 3000 | sed ':a;N;$$!ba;s/\n/%0A/g'); echo "::error title=eslint::$$out"; exit 3
 
 ## Every locale must have every namespace and key of English, except the gaps
 ## recorded in core/http/react-ui/i18n-baseline.json, which may only shrink.
