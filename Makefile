@@ -1894,7 +1894,7 @@ test-ui-unit:
 	-@cd core/http/react-ui && npm run lint:ui-kit > /tmp/step-uikit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-uikit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=uikit::rc=$$rc %0A $$msg"
 	-@cd core/http/react-ui && npm run lint:colours > /tmp/step-colours.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-colours.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=colours::rc=$$rc %0A $$msg"
 	-@cd core/http/react-ui && npm run lint:page-widths > /tmp/step-widths.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-widths.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=widths::rc=$$rc %0A $$msg"
-	-@cd core/http/react-ui && npm run test:unit > /tmp/step-unit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-unit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=unit::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run test:unit > /tmp/u.log 2>&1; rc=$$?; msg=$$(grep -a 'failed' /tmp/u.log | cut -c1-500 | head -8 | tr '"{}' '   ' | paste -sd '|'); echo "::error title=unit::rc=$$rc $$msg"; msg2=$$(grep -a -v passed /tmp/u.log | tail -n 12 | cut -c1-300 | tr '"{}' '   ' | paste -sd '|'); echo "::error title=unit-tail::$$msg2"
 
 ## Every locale must have every namespace and key of English, except the gaps
 ## recorded in core/http/react-ui/i18n-baseline.json, which may only shrink.
