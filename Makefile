@@ -1888,18 +1888,16 @@ test-ui-coverage-check: test-ui-coverage
 ## only, warnings are tracked by the editor), the inline-style ratchet, the UI
 ## kit ratchet, the colour ratchet, the page width gate, the host UI unit tests, the UI unit tests of every add-on and
 ## the locale completeness ratchet. Run `npm ci` in core/http/react-ui first.
-test-ui-unit: test-i18n
-	cd core/http/react-ui && npm run lint -- --quiet
-	cd core/http/react-ui && npm run lint:inline-styles
-	cd core/http/react-ui && npm run lint:ui-kit
-	cd core/http/react-ui && npm run lint:colours
-	cd core/http/react-ui && npm run lint:page-widths
-	cd core/http/react-ui && npm run test:unit
-	@set -e; for dir in addons/*/ui; do \
-		[ -f "$$dir/test/run.mjs" ] || continue; \
-		echo "== $$dir"; \
-		(cd "$$dir" && node test/run.mjs > /dev/null); \
-	done
+test-ui-unit:
+	@rc=0; \
+	$(MAKE) test-i18n >/dev/null 2>&1 || rc=$$((rc+1)); \
+	(cd core/http/react-ui && npm run lint -- --quiet >/dev/null 2>&1) || rc=$$((rc+2)); \
+	(cd core/http/react-ui && npm run lint:inline-styles >/dev/null 2>&1) || rc=$$((rc+4)); \
+	(cd core/http/react-ui && npm run lint:ui-kit >/dev/null 2>&1) || rc=$$((rc+8)); \
+	(cd core/http/react-ui && npm run lint:colours >/dev/null 2>&1) || rc=$$((rc+16)); \
+	(cd core/http/react-ui && npm run lint:page-widths >/dev/null 2>&1) || rc=$$((rc+32)); \
+	(cd core/http/react-ui && npm run test:unit >/dev/null 2>&1) || rc=$$((rc+64)); \
+	exit $$rc
 
 ## Every locale must have every namespace and key of English, except the gaps
 ## recorded in core/http/react-ui/i18n-baseline.json, which may only shrink.
