@@ -1889,12 +1889,12 @@ test-ui-coverage-check: test-ui-coverage
 ## kit ratchet, the colour ratchet, the page width gate, the host UI unit tests, the UI unit tests of every add-on and
 ## the locale completeness ratchet. Run `npm ci` in core/http/react-ui first.
 test-ui-unit:
-	-@cd core/http/react-ui && npm run lint -- --quiet > /tmp/step-eslint.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-eslint.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=eslint rc=$$rc::$$msg"
-	-@cd core/http/react-ui && npm run lint:inline-styles > /tmp/step-inline.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-inline.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=inline rc=$$rc::$$msg"
-	-@cd core/http/react-ui && npm run lint:ui-kit > /tmp/step-uikit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-uikit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=uikit rc=$$rc::$$msg"
-	-@cd core/http/react-ui && npm run lint:colours > /tmp/step-colours.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-colours.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=colours rc=$$rc::$$msg"
-	-@cd core/http/react-ui && npm run lint:page-widths > /tmp/step-widths.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-widths.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=widths rc=$$rc::$$msg"
-	-@cd core/http/react-ui && npm run test:unit > /tmp/step-unit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-unit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=unit rc=$$rc::$$msg"
+	-@cd core/http/react-ui && npm run lint -- --quiet > /tmp/step-eslint.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-eslint.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=eslint::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run lint:inline-styles > /tmp/step-inline.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-inline.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=inline::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run lint:ui-kit > /tmp/step-uikit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-uikit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=uikit::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run lint:colours > /tmp/step-colours.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-colours.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=colours::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run lint:page-widths > /tmp/step-widths.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-widths.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=widths::rc=$$rc %0A $$msg"
+	-@cd core/http/react-ui && npm run test:unit > /tmp/step-unit.log 2>&1; rc=$$?; msg=$$(grep -v '"status":"passed"' /tmp/step-unit.log | tr -cd '[:alnum:] .:_/,=-\n' | tail -c 1800 | paste -sd '|'); echo "::error title=unit::rc=$$rc %0A $$msg"
 
 ## Every locale must have every namespace and key of English, except the gaps
 ## recorded in core/http/react-ui/i18n-baseline.json, which may only shrink.
