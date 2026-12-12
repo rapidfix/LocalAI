@@ -46,7 +46,7 @@ static nlohmann::json gb10_report() {
     return nlohmann::json::parse(R"({"devices":[{"index":0,"name":"NVIDIA GB10","arch":"sm_121","integrated":true,
         "switches":{"localai_pdl_stage":{"state":"on"},"localai_mmq_few_start":{"state":"on"},
         "localai_moe_group_small":{"state":"on","detail":"q5_0,mxfp4"},
-        "localai_mmq_stream_k_order":{"state":"on"},"localai_fa_ncols2":{"state":"off"},"localai_mmq_fused_iq":{"state":"on"},"localai_fa_q4_0_rows":{"state":"on"},
+        "localai_mmq_stream_k_order":{"state":"on"},"localai_fa_ncols2":{"state":"off"},"localai_mmq_fused_iq":{"state":"on"},"localai_fa_q4_0_rows":{"state":"on"},"localai_li_small_tile":{"state":"on"},"localai_hc_norm":{"state":"on"},
         "localai_rdna35_q6k_mmq":{"state":"not_used"},"localai_rdna35_fa_wmma_nogqa":{"state":"not_used"}}}]})");
 }
 
@@ -86,6 +86,9 @@ int main() {
         EXPECT(state_of(r, "localai_moe_cache_preload") == "on");
         EXPECT(state_of(r, "localai_mmq_fused_iq") == "on");
         EXPECT(state_of(r, "localai_fa_q4_0_rows") == "on");
+        EXPECT(state_of(r, "localai_ngram_auto") == "on");
+        EXPECT(state_of(r, "localai_li_small_tile") == "on");
+        EXPECT(state_of(r, "localai_hc_norm") == "on");
         EXPECT(find_switch(r, "localai_pdl_stage")->value("set_by", std::string()) == "default");
     }
 
@@ -104,10 +107,12 @@ int main() {
     // Thor: the automatic choice of 0024 and 0025 is on, and the report says so.
     {
         const auto rep = nlohmann::json::parse(R"({"devices":[{"index":0,"name":"NVIDIA Thor","arch":"sm_110","integrated":false,
-            "switches":{"localai_split_gate":{"state":"on"},"localai_small_k_inclusive":{"state":"on"}}}]})");
+            "switches":{"localai_split_gate":{"state":"on"},"localai_small_k_inclusive":{"state":"on"},"localai_mmvq_geom":{"state":"on"},"localai_li_small_tile":{"state":"on"}}}]})");
         const auto r = build_engine_defaults({{"CUDA0", "CUDA", "NVIDIA Thor", true}}, rep, {}, env_of({}));
         EXPECT(state_of(r, "localai_split_gate") == "on");
         EXPECT(state_of(r, "localai_small_k_inclusive") == "on");
+        EXPECT(state_of(r, "localai_mmvq_geom") == "on");
+        EXPECT(state_of(r, "localai_li_small_tile") == "on");
     }
 
     // A discrete card: separate memory, 0020 not used.
@@ -160,6 +165,7 @@ int main() {
         EXPECT(r["devices"].empty());
         EXPECT(state_of(r, "localai_fast_sample") == "on");
         EXPECT(state_of(r, "localai_graph_arenas") == "on");
+        EXPECT(state_of(r, "localai_ngram_auto") == "on");
         EXPECT(state_of(r, "localai_pdl_stage") == "not_used");
         EXPECT(state_of(r, "localai_moe_stream") == "not_used");
         EXPECT(state_of(r, "localai_moe_prefetch") == "not_used");

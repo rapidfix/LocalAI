@@ -38,7 +38,7 @@ export default function ConnectionsSection({ setup, inbox }) {
       <header className="ao-box__head">
         <div>
           <h3 id="ao-setup-connections" className="ao-box__title">{t('setup.connection.title')}</h3>
-          <p className="ao-note">{t(several ? 'connections.note' : 'connections.noteOne')}</p>
+          <p className="ao-note">{t(setup.asks.reminderConnection ? 'connections.noteReminders' : several ? 'connections.note' : 'connections.noteOne')}</p>
         </div>
         {canAdd && (
           <Button size="sm" icon={!several && chosen.length ? 'swap' : 'plus'} disabled={busy} onClick={() => setEditing('')} data-testid="delegation-binding">
@@ -50,11 +50,11 @@ export default function ConnectionsSection({ setup, inbox }) {
         <EmptyState
           variant="unavailable"
           title={t('setup.connection.noneTitle')}
-          body={t('setup.connection.noneBody')}
+          body={t(setup.asks.reminderConnection ? 'setup.connection.noneBodyReminders' : 'setup.connection.noneBody')}
           actions={<Button size="sm" icon="plus" to={NEW_CONNECTION}>{t('setup.connection.new')}</Button>}
         />
       )}
-      {bindings.length > 0 && chosen.length === 0 && <p className="ao-note">{t('setup.connection.notChosen')}</p>}
+      {bindings.length > 0 && chosen.length === 0 && <p className="ao-note">{t(setup.asks.reminderConnection ? 'setup.connection.notChosenReminders' : 'setup.connection.notChosen')}</p>}
       <ul className="ao-rows">
         {chosen.map(c => {
           const b = bindingOf(view, c.binding)

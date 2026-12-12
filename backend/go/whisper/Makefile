@@ -8,7 +8,7 @@ JOBS?=$(shell nproc --ignore=1 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || e
 
 # whisper.cpp version
 WHISPER_REPO?=https://github.com/ggml-org/whisper.cpp
-WHISPER_CPP_VERSION?=45acbbae461c975622bdb6093176b6ddabd1b9ff
+WHISPER_CPP_VERSION?=c331e9ca30b539cb5104150cabd654b6d6cd011c
 SO_TARGET?=libgowhisper.so
 
 CMAKE_ARGS+=-DBUILD_SHARED_LIBS=OFF

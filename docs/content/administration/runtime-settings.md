@@ -73,7 +73,7 @@ Changes to watchdog settings are applied immediately by restarting the watchdog 
 - **LRU Eviction Max Retries**: Maximum number of retries when waiting for busy models to become idle before eviction (default: 30)
 - **LRU Eviction Retry Interval**: Interval between retries when waiting for busy models (default: `1s`)
 - **Swap models when memory is full** (`model_swap`, default on, applies at once): when a new model needs room (the active model limit is reached, or a loaded model holds the same concurrency group), unload the least recently used idle model to make room. When off, LocalAI never unloads a model for another one: the request waits for the LRU retry window (retries x interval) and, if no room frees up, gets `503` with a `Retry-After` header. The idle watchdog and the memory reclaimer still unload models. The flag is `--model-swap` (`--no-model-swap`, environment `LOCALAI_MODEL_SWAP=false`)
-- **Unload idle models to make room for new ones** (`distributed_memory_eviction`, default off, distributed mode only, applies at once): when the size of a model comes from its weight file and no worker node has that much free memory, unload least recently used idle models on a node to make room. A model in use is never unloaded, and the next request for an unloaded model loads it again. The load is never refused. A worker can allow or forbid it for its node, and an administrator can choose **Inherit**, **Allow** or **Never** for each node in its panel on the Workers page. In Settings the row shows how many nodes follow the switch, always allow it or never do, with a link to the Workers page. The flag is `--distributed-memory-eviction` (environment `LOCALAI_DISTRIBUTED_MEMORY_EVICTION`). See [Eviction for memory]({{%relref "/administration/distributed-mode#eviction-for-memory" %}})
+- **Unload idle models to make room for new ones** (`distributed_memory_eviction`, default off, distributed mode only, applies at once): when the size of a model comes from its weight file and no worker node has that much free memory, unload least recently used idle models on a node to make room. A model in use is never unloaded, and the next request for an unloaded model loads it again. The load is never refused. A worker can allow or forbid it for its node, and an administrator can choose **Inherit**, **Allow** or **Never** for each node on the page of the worker. In Settings the row shows how many nodes follow the switch, always allow it or never do, with a link to the Workers page. The flag is `--distributed-memory-eviction` (environment `LOCALAI_DISTRIBUTED_MEMORY_EVICTION`). See [Eviction for memory]({{%relref "/administration/distributed-mode#eviction-for-memory" %}})
 
 > **Note:** The "Single Backend" setting is deprecated. Use "Max Active Backends" set to `1` for single-backend behavior.
 
@@ -140,6 +140,7 @@ Each frontend keeps these settings for its own disk, in its own `runtime_setting
 ### Debug and Logging
 
 - **Debug Mode**: Enable debug logging (deprecated, use log-level instead)
+- **Worker history** (`worker_history_retention_days`, default 7, and `worker_history_daily_retention_days`, default 90, each 1 to 90, one value for the cluster): how long the 5-minute and the daily rows of the [stored history]({{% relref "/administration/distributed-mode#stored-history" %}}) are kept. The cleanup runs once an hour.
 
 ### API Security
 
@@ -177,8 +178,8 @@ Configure the collections (the knowledge base) and the models the [chats]({{%rel
 
 - **Collections**: Enable or disable the collections service (the Knowledge page)
 - **Default model for collections**: Default LLM model of the collections service
-- **Chat image model** (`chats_vision_model`, default empty, applies at once): the model the chats use to describe an image (`describe_image`). Empty, or a model that is not installed: the chat's own model when it can look at images, else the first installed model, by name, that can.
-- **Chat transcription model** (`chats_transcription_model`, default empty, applies at once): the model the chats use to transcribe audio. Empty, or a model that is not installed: the first installed model, by name, that can transcribe.
+- **Chat image model** (`chats_vision_model`, default empty, applies at once): the model the chats use to describe an image (`describe_image`). Empty, or a model that is not installed: the chat's own model when it can look at images, else a loaded model that can, else the first installed model, by name, that can.
+- **Chat transcription model** (`chats_transcription_model`, default empty, applies at once): the model the chats use to transcribe audio. Empty, or a model that is not installed: a loaded model that can transcribe, else the first installed model, by name, that can.
 - **Embedding Model**: Model used for knowledge base embeddings (default: `granite-embedding-107m-multilingual`)
 - **Max Chunking Size**: Maximum chunk size for document ingestion (default: `400`)
 - **Chunk Overlap**: Overlap between document chunks (default: `0`)
@@ -237,9 +238,10 @@ The **Tools** tab lists the built-in chat tools, from `GET /api/chats/admin/tool
   - `chats_trigger_run_limit` (a duration from `1m` to `24h`, default `15m`): the longest one trigger run may take. A longer run is stopped and fails. A trigger can set a shorter time limit of its own (`run_limit`); this setting is the ceiling, so a trigger that asks for more runs at this one. A change applies to the runs that start after it and to the check of a run that is found running after a restart.
   - `chats_trigger_max_per_user` (1 to 1000, default 50): how many triggers a user may have. A user who has more keeps them but cannot add another.
   - `chats_trigger_max_daily_cap` (1 to 1000, default 1000): the highest daily limit one trigger may have. A trigger with a higher limit runs at this one.
+- **Agent runs at once** (`chats_agent_runs_at_once`, 1 to 1000, default 32, applies at once): the most runs of saved agents that may go at the same time on the whole server, from chats, triggers and add-ons, for all people. A further run waits until one ends (see [Runs at once]({{% relref "/features/chats-and-agents/chats-agents#runs-at-once" %}})). It is also the highest number an agent's own **Runs at once** can be set to. In a cluster the count is read from the shared database, so every frontend sees the same number.
 - **Agent runs of add-ons** (apply at once; see [`agent.run`]({{% relref "/addons/contract-reference/host-operations" %}})). The limits are per delegation, that is, per person and add-on, and all the agents that the person lets the add-on run share them:
-  - `chats_addon_runs_per_hour` (1 to 1000, default 120): how many runs the add-on may start in an hour.
-  - `chats_addon_runs_at_once` (1 to 32, default 4): how many of those runs may be going at once.
+  - `chats_addon_runs_per_hour` (1 to 1000, default 120): how many runs the add-on may start in an hour. A run that waits for a free place counts when it starts.
+  - `chats_addon_runs_at_once` (1 to 32, default 4): how many of those runs may be going at once for one person and one add-on. It works inside `chats_agent_runs_at_once` and inside the agent's own limit: the lowest number decides.
 - **Direct tool calls of add-ons** (apply at once; see [`tool.call`]({{% relref "/addons/contract-reference/host-operations#toolcall-feature-level-25" %}})), per delegation:
   - `chats_addon_tool_calls_per_hour` (1 to 10000, default 600): how many reading tools the add-on may call in an hour.
   - `chats_addon_tool_calls_at_once` (1 to 32, default 4): how many of those calls may be going at once.

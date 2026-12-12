@@ -939,6 +939,31 @@ var runtimeSettingsFields = []fieldSpec{
 			return true
 		}),
 
+	withApply(field("worker_history_retention_days",
+		func(s *RuntimeSettings) **int { return &s.WorkerHistoryRetentionDays },
+		func(o *ApplicationConfig) int { v, _ := o.EffectiveWorkerHistoryRetention(); return v },
+		func(o *ApplicationConfig, v int) { o.setWorkerHistoryRetentionDays(v) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.WorkerHistoryRetentionDays; v < 1 || v > MaxWorkerHistoryDays {
+				xlog.Warn("invalid worker_history_retention_days in runtime settings", "value", v)
+				return false
+			}
+			o.setWorkerHistoryRetentionDays(*s.WorkerHistoryRetentionDays)
+			return true
+		}),
+	withApply(field("worker_history_daily_retention_days",
+		func(s *RuntimeSettings) **int { return &s.WorkerHistoryDailyRetentionDays },
+		func(o *ApplicationConfig) int { _, v := o.EffectiveWorkerHistoryRetention(); return v },
+		func(o *ApplicationConfig, v int) { o.setWorkerHistoryDailyRetentionDays(v) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.WorkerHistoryDailyRetentionDays; v < 1 || v > MaxWorkerHistoryDays {
+				xlog.Warn("invalid worker_history_daily_retention_days in runtime settings", "value", v)
+				return false
+			}
+			o.setWorkerHistoryDailyRetentionDays(*s.WorkerHistoryDailyRetentionDays)
+			return true
+		}),
+
 	// The cap on add-on tools one chat is offered: read at each discovery, so
 	// no restart. The snapshot is the limit that applies, so the page shows 64
 	// while the setting is unset.
@@ -1117,6 +1142,14 @@ var runtimeSettingsFields = []fieldSpec{
 		func(o *ApplicationConfig, v int) {
 			o.chatsLimitsMu.Lock()
 			o.ChatsAddonRunsAtOnce = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_agent_runs_at_once", MaxChatsAgentRunsAtOnce,
+		func(s *RuntimeSettings) **int { return &s.ChatsAgentRunsAtOnce },
+		(*ApplicationConfig).EffectiveChatsAgentRunsAtOnce,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsAgentRunsAtOnce = v
 			o.chatsLimitsMu.Unlock()
 		}),
 	loopIntField("chats_addon_tool_calls_per_hour", MaxChatsAddonToolCallsPerHour,

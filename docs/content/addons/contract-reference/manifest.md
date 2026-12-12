@@ -78,7 +78,7 @@ The four compatibility ranges above are integers that every published add-on sta
 without making every published add-on incompatible, so the host also has a **feature
 level**: one integer that counts the additive manifest features it understands.
 
-- The host declares its level (`contract.HostFeatureLevel`). This version has level 27. Level 23 adds `librarySources` for signed-file installation.
+- The host declares its level (`contract.HostFeatureLevel`). This version has level 33. Level 23 adds `librarySources` for signed-file installation. Level 29 adds no manifest field: it is [`workspace.export.chat`]({{% relref "/addons/contract-reference/host-operations#export-a-file-of-the-calling-chat-feature-level-29" %}}) and the [files of a message]({{% relref "/addons/contract-reference/host-operations#send-files-with-a-message-feature-level-29" %}}) (`delegation.get` returns `chatExport` and `messageFiles`).
   A host that predates the levels is level 1.
 - A manifest may set `featureLevel` (a positive integer, default 1). It states the level
   the add-on needs. A manifest that uses a field of a higher level must say so: the
@@ -102,9 +102,9 @@ level**: one integer that counts the additive manifest features it understands.
   `chatFiles` on a write tool definition (see
   [Save a file into the chat's files]({{% relref "/features/addon-sdk#save-a-file-into-the-chats-files" %}})) is level 16.
 - Level 17 adds `capabilities.credentialHosts`: the registry hosts for which the add-on
-  asks to set a username and password with `credentials.set`. Each is a `host` or
+  asks to set a username and password with `credentials.set` or `p2p.relays.credential.set`. Each is a `host` or
   `host:port` name in lower case, without scheme, path, wildcard, user or the port 443.
-  The list holds at most 32 hosts and needs `credentials.set` in `hostOperations`.
+  The list holds at most 32 hosts and needs `credentials.set` or `p2p.relays.credential.set` in `hostOperations`.
   See [Registry credentials]({{% relref "/addons/contract-reference/host-operations#registry-credentials" %}}).
 - Level 18 adds `ui.setup`: the page of the add-on that sets up the server.
   See [Setup page]({{% relref "/addons/contract-reference/host-operations#setup-page" %}}).
@@ -139,6 +139,27 @@ level**: one integer that counts the additive manifest features it understands.
   [Agent setup, roles and purposes]({{% relref "/addons/contract-reference/host-operations#agent-setup-roles-and-purposes-feature-level-27" %}})).
   An add-on that declares the block declares level 27. One that only sends `purpose` or
   `agentRole` can detect the host at run time with `delegation.get`.
+- Level 28 adds no manifest field. An add-on that declares it takes agent runs that
+  **wait**: `agent.run` and `agent.result` may answer `waiting` with a `place`, and
+  each agent in `delegation.get` may carry `runsAtOnce` (see
+  [Agent runs that wait]({{% relref "/addons/contract-reference/host-operations#agent-runs-that-wait-feature-level-28" %}})).
+- Level 30 adds `recipients`, `detail` and `overdue` on `capabilities.events[]`, and
+  `{a.dot.path}` placeholders in their `link`.
+  See [Reminders]({{% relref "/addons/contract-reference/reminders" %}}).
+- Level 31 adds `capabilities.ui.widgets`, the tiles a person may add to Home. See
+  [Home widgets]({{% relref "/addons/contract-reference/apps-and-pages#home-widgets-feature-level-31" %}}).
+- Level 32 adds no manifest field. An add-on that declares it can use the account limit
+  operations `users.limit.set`, `users.limit.clear` and `users.limit.status`, and an older
+  host refuses to install it.
+- Level 33 adds `capabilities.resources.agentDefault` (the value `all`), the `agentLimit`
+  field of the request envelope, the host operations `resources.register` and
+  `resources.release`, `limit` on each agent of `delegation.get` and `resourceId` on
+  `connector.notify`. See
+  [Resources of an agent]({{% relref "/addons/contract-reference/owner-forwarding#resources-of-an-agent-feature-level-33" %}}).
+- Level 34 adds no manifest field. An add-on that declares it can use the P2P relay
+  operations `p2p.relays.set`, `p2p.relays.credential.set`, `p2p.relays.credential.delete`
+  and `p2p.status`, and an older host refuses to install it. `capabilities.credentialHosts`
+  also stands on `p2p.relays.credential.set`, in place of `credentials.set`.
 - A host with a lower level refuses the add-on with the plain reason **needs a newer
   LocalAI**. The add-on is not installed and not upgraded. A failed install or upgrade has
   the cause `needs_newer_host`, and an update check shows the add-on as incompatible with
@@ -485,6 +506,9 @@ draw the same thing.
   `allowCustom` (a typed name is accepted); `clearable`; `searchable`; `variant`
   (`chip` or `field`); `models` and `loading` when the add-on holds the list itself.
   `HomeModelPicker` and `ModelSelector` stay as names for the same picker.
+- `sdk.ui` also has the two views of a private file result: `ArtifactCard` and
+  `ArtifactViewer`, which shows a picture, video, text or HTML file in place. See
+  [Show a file in the page]({{% relref "/addons/contract-reference/apps-and-pages#show-a-file-in-the-page" %}}).
 - `sdk.ui` also has the settings kit, for a settings section or any form: see
   [The settings kit](#the-settings-kit).
 - `sdk.ui` also has the Share dialog, `ShareDialog`, and the role and sharing line
@@ -514,6 +538,8 @@ draw the same thing.
   for the signed-in person (see [User settings]({{% relref "/addons/contract-reference/host-operations#user-settings" %}})). Both calls are bound to
   the add-on that makes them; a page cannot name another add-on. A write is the person's
   own action from their browser session.
+- `sdk.reminders`: `settings`, `saveSettings`, `dismiss` and `test` for the signed-in
+  person's [reminders]({{% relref "/addons/contract-reference/reminders#from-the-add-on-page" %}}) of one resource.
 - `sdk.viewer`: `isAdmin()` and `hasFeature(name)`. They answer for the signed-in
   user and are read-only. The server still decides every call.
 - `sdk.iconNames`: the icon names `sdk.Icon` can draw. Any other name draws a

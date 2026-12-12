@@ -105,6 +105,21 @@ var PatchSwitches = []PatchSwitch{
 		Doc: "Decode of models whose rows are exactly at the short-row limit (2048 values for Q4_K, for example): they also take the short-row mat-vec kernel. From an earlier revision of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5-3B Q4_K_M decoded 18% faster and OLMoE 7% faster, or 22% and 18% together with the gate weight loop. On runs it on every GPU that has this kernel: on GB10 it was 1% to 3% slower. Off runs the upstream code.",
 	},
 	{
+		Option: "localai_mmvq_geom", Env: "LLAMA_LOCALAI_MMVQ_GEOM",
+		Patch: "0026-cuda-mmvq-thor-geometry.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Launch geometry of the mat-vec kernel for single-token decode matmuls of mixture-of-experts models with Q5_K, Q6_K and Q8_0 weights: a block of 1 or 2 warps on 4 rows instead of 4 warps on one row, for one token of an expert matmul and for 1 to 3 columns of the other matmuls. Auto runs it only on Jetson Thor, where decode of a 35B-A3B model with 3B active parameters was 5% to 8% faster, a window of 2 or 3 tokens 7% to 9% faster in llama-bench, and decode with MTP up to 1% faster. It has not been measured on GB10. On runs it on every NVIDIA GPU. Off (0) runs the upstream geometry. The sum of a row is added in another order, so plain decode can differ from the upstream result in the last bits; MTP output was identical.",
+	},
+	{
+		Option: "localai_li_small_tile", Env: "LLAMA_LOCALAI_LI_SMALL_TILE",
+		Patch: "0096-cuda-lightning-indexer-small-tile.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA and AMD ROCm",
+		Doc: "Decode of several sequences and speculative verify of models with a 4-head block selection indexer (Qwen4): for 2 to 7 tokens the indexer reads the keys once for several tokens instead of once per token. From an open llama.cpp pull request. Auto runs it only on DGX Spark (GB10) and Jetson Thor. On Thor, a 35B-A3B model with 3B active parameters decoding 4 or 6 sequences was 3% to 5% faster at a 32K context and 11% faster with 4 sequences at 100K; one stream with MTP gained up to 2%. On GB10, 6 sequences were 5% faster at 32K and 34% faster at 100K, and 4 sequences 18% faster at 100K. On runs it on every GPU. Off runs the upstream code. Prompt processing does not change.",
+	},
+	{
+		Option: "localai_hc_norm", Env: "LLAMA_LOCALAI_HC_NORM",
+		Patch: "0097-cuda-hc-norm-fusion.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Prompt reading of models with hyper-connection residual streams (Qwen4): the norm in front of each mix does not write its normalised stream. The matmul quantises its input straight from the raw stream and the mix computes the norm again, so each mix moves less memory. The output is bit-identical to the upstream nodes. Auto runs it only on DGX Spark (GB10) and Jetson Thor. With a 35B-A3B model, GB10 read prompts of 4K, 16K and 100K tokens 4% to 5% faster and Thor prompts of 4K and 16K tokens about 2% faster. On runs it on every NVIDIA GPU. Off runs the upstream code. Decode and prompts below 32 tokens do not change.",
+	},
+	{
 		Option: "localai_rdna35_q6k_mmq", Env: "LLAMA_LOCALAI_RDNA35_Q6K_MMQ",
 		Patch: "0040-hip-rdna35-q6k-mmq.patch", Default: PatchOn, Hardware: "AMD ROCm, RDNA3.5",
 		Doc: "Q6_K weights with 257 to 512 prompt tokens use the quantized matmul kernel instead of a dequantize and a hipBLAS matmul. " +
@@ -162,6 +177,11 @@ var PatchSwitches = []PatchSwitch{
 		Option: "localai_fa_q4_0_rows", Env: "LLAMA_LOCALAI_FA_Q4_0_ROWS",
 		Patch: "0094-cuda-fa-q4-0-sparse-rows.patch", Default: PatchOn, Hardware: "NVIDIA CUDA",
 		Doc: "Decode of models that read only some cells of a long context (the sparse attention layers of Qwen4) with a q4_0 K/V cache: only the cells they need are converted to f16 and the sparse MMA kernel runs, where the dense kernel read every cell. Backport of an open llama.cpp pull request. On GB10, Qwen3.8 Flash-Next IQ3_XXS decoded 10% faster at a 32K context and 21% faster at 64K; short contexts did not change. It is a different kernel from the dense one, so a long greedy answer can diverge after a few dozen words. Off runs the upstream path.",
+	},
+	{
+		Option: "localai_ngram_auto", Env: "LLAMA_LOCALAI_NGRAM_AUTO",
+		Patch: "0093-spec-ngram-auto.patch", Default: PatchOn, Hardware: "Every backend, for models with no draft model and no MTP",
+		Doc: "With no draft model and no MTP, the server drafts from the text itself: it copies what followed the last time the current words appeared, and the model checks every drafted token, so the output is the same. It times what drafting costs and stops it where it does not pay, so models that run partly from disk lose nothing. On GB10 with Qwen3-8B at 1 stream, answers that repeat their input (code edits, quotes) ran 2.7x to 5.4x faster; other text ran within 1% of the speed without it. A mixture-of-experts model drafts only while one request generates (spec_max_streams changes that); one that streams its experts from disk gets this drafter only with a single slot. A model with spec_type: none never gets this drafter, also with this switch on. Off keeps upstream behaviour: no drafting without a draft model.",
 	},
 }
 

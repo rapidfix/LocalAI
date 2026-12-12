@@ -47,6 +47,12 @@ type StorageLimitError struct {
 	Shortfall int64
 	// Freeable is how many bytes the unprotected items hold.
 	Freeable int64
+	// Kept is how many bytes of the category stay when everything that may be
+	// deleted is gone: protected items and the files that stay with them.
+	Kept int64
+	// TooLarge is true when the write alone is above the limit, so that
+	// deleting nothing or everything gives the same answer.
+	TooLarge bool
 }
 
 func (e *StorageLimitError) Error() string {
@@ -71,11 +77,17 @@ type Report struct {
 	DiskTotal int64
 	// Plan lists the evictions in order.
 	Plan Plan
+	// Items lists every item of the category, protected ones included.
+	Items []Item
 	// Protected lists the items that were skipped because they are in use.
 	Protected []Item
 	// Limit is the limit that is not met when the plan is not sufficient.
 	LimitKind string
 	Limit     int64
+	// Kept and TooLarge say why the plan is not sufficient, as in
+	// StorageLimitError.
+	Kept     int64
+	TooLarge bool
 }
 
 // Result is what Reclaim did.
@@ -201,21 +213,29 @@ func (e *Enforcer) Plan(ctx context.Context, cat Category, incoming int64) (Repo
 	if err != nil {
 		return Report{}, err
 	}
-	return e.plan(ctx, c, incoming)
+	return e.plan(ctx, c, incoming, nil)
 }
 
-func (e *Enforcer) plan(ctx context.Context, c Collector, incoming int64) (Report, error) {
+// plan makes the plan of a category. A non-nil change is applied to the limits
+// of the settings.
+func (e *Enforcer) plan(ctx context.Context, c Collector, incoming int64, change func(Limits) Limits) (Report, error) {
 	cat := c.Category()
+	items, err := c.Items(ctx)
+	if err != nil {
+		return Report{}, fmt.Errorf("list %s items: %w", cat, err)
+	}
+	// Read after the listing, so that a collector which marks its items with
+	// the settings in force when it started to list can tell in Delete that a
+	// plan was made with limits that have changed since.
 	st := e.src.Settings(cat)
 	policy, limits, err := st.Resolve(cat)
 	if err != nil {
 		return Report{}, err
 	}
-	items, err := c.Items(ctx)
-	if err != nil {
-		return Report{}, fmt.Errorf("list %s items: %w", cat, err)
+	if change != nil {
+		limits = change(limits)
 	}
-	rep := Report{Category: cat, Enabled: st.Enabled, Limits: limits, Incoming: incoming, ItemCount: len(items)}
+	rep := Report{Category: cat, Enabled: st.Enabled, Limits: limits, Incoming: incoming, ItemCount: len(items), Items: items}
 	counted := map[string]struct{}{}
 	for _, it := range items {
 		rep.Used += it.Size
@@ -250,6 +270,7 @@ func (e *Enforcer) plan(ctx context.Context, c Collector, incoming int64) (Repor
 	if kind, limit := neverFits(incoming, limits, rep.DiskTotal); kind != "" {
 		rep.Plan = Plan{Sufficient: false, Shortfall: subSat(incoming, limit)}
 		rep.LimitKind, rep.Limit = kind, limit
+		rep.TooLarge = true
 		return rep, nil
 	}
 	rep.Plan, err = BuildPlan(Input{
@@ -261,6 +282,7 @@ func (e *Enforcer) plan(ctx context.Context, c Collector, incoming int64) (Repor
 	}
 	if !rep.Plan.Sufficient {
 		rep.LimitKind, rep.Limit = unmetLimit(rep)
+		rep.Kept = subSat(rep.Used, rep.Plan.BytesFreed)
 	}
 	return rep, nil
 }
@@ -293,6 +315,7 @@ func (e *Enforcer) limitError(r Report) *StorageLimitError {
 	return &StorageLimitError{
 		Category: r.Category, Needed: r.Incoming, LimitKind: r.LimitKind, Limit: r.Limit,
 		Shortfall: r.Plan.Shortfall, Freeable: r.Plan.BytesFreed,
+		Kept: r.Kept, TooLarge: r.TooLarge,
 	}
 }
 
@@ -320,7 +343,23 @@ func (e *Enforcer) Reclaim(ctx context.Context, cat Category, incoming int64) (R
 		return Result{}, err
 	}
 	defer func() { <-lock }()
-	return e.reclaimLocked(ctx, c, incoming, false)
+	return e.reclaimLocked(ctx, c, incoming, false, nil)
+}
+
+// MakeRoom is Reclaim with limits that the caller changes, for a write that
+// must happen even when a default limit cannot be kept. change gets the limits
+// of the settings as the plan reads them. The category still has to be
+// enabled.
+func (e *Enforcer) MakeRoom(ctx context.Context, cat Category, incoming int64, change func(Limits) Limits) (Result, error) {
+	c, lock, err := e.collector(cat)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := acquire(ctx, lock); err != nil {
+		return Result{}, err
+	}
+	defer func() { <-lock }()
+	return e.reclaimLocked(ctx, c, incoming, false, change)
 }
 
 // Enabled reports whether a category is switched on now.
@@ -328,18 +367,34 @@ func (e *Enforcer) Enabled(cat Category) bool {
 	return e.src.Settings(cat).Enabled
 }
 
+// timerEvictions is what the background check deletes of a plan: all of it
+// when it meets the limits, otherwise only the items past their time to live,
+// because those do not depend on the limits.
+func timerEvictions(p Plan) []Eviction {
+	if p.Sufficient {
+		return p.Evict
+	}
+	var out []Eviction
+	for _, ev := range p.Evict {
+		if ev.Reason == ReasonTTL {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
 // reclaimLocked plans and carries out a reclaim. With timer set, the call is
 // the background check: the items past their time to live go even when the
 // plan as a whole cannot meet a limit, because they do not depend on the
 // caps. A write or a manual run is all or nothing: a plan that cannot meet
 // its limits deletes nothing.
-func (e *Enforcer) reclaimLocked(ctx context.Context, c Collector, incoming int64, timer bool) (Result, error) {
+func (e *Enforcer) reclaimLocked(ctx context.Context, c Collector, incoming int64, timer bool, change func(Limits) Limits) (Result, error) {
 	// A switched-off category costs nothing: no listing, no disk read. A
 	// store that cannot be read must not fail a write that no limit covers.
 	if !e.Enabled(c.Category()) {
 		return Result{Report: Report{Category: c.Category(), Incoming: incoming}}, nil
 	}
-	rep, err := e.plan(ctx, c, incoming)
+	rep, err := e.plan(ctx, c, incoming, change)
 	if err != nil {
 		return Result{}, err
 	}
@@ -356,12 +411,7 @@ func (e *Enforcer) reclaimLocked(ctx context.Context, c Collector, incoming int6
 				"limit", rep.LimitKind, "missing_bytes", rep.Plan.Shortfall, "incoming_bytes", incoming)
 			return res, limitErr
 		}
-		evict = nil
-		for _, ev := range rep.Plan.Evict {
-			if ev.Reason == ReasonTTL {
-				evict = append(evict, ev)
-			}
-		}
+		evict = timerEvictions(rep.Plan)
 		xlog.Warn("Storage limit cannot be met, only items past their time to live are deleted", "category", rep.Category,
 			"limit", rep.LimitKind, "missing_bytes", rep.Plan.Shortfall, "ttl_items", len(evict))
 	}
@@ -505,7 +555,7 @@ func (e *Enforcer) RunOnce(ctx context.Context) {
 		}
 		func() {
 			defer func() { <-lock }()
-			if _, err := e.reclaimLocked(ctx, c, 0, true); err != nil {
+			if _, err := e.reclaimLocked(ctx, c, 0, true, nil); err != nil {
 				var le *StorageLimitError
 				if !errors.As(err, &le) { // limit errors are logged already
 					xlog.Warn("Storage reclaim round failed", "category", cat, "error", err)

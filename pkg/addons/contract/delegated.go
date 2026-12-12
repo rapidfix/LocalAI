@@ -57,6 +57,16 @@ var DelegatedOps = []string{DelegationGetOp, ConnectorNotifyOp, ConnectorActions
 // asks DelegationView.ListsAgents and sends it only to a host that does.
 const DelegatedAgentsFeatureLevel uint64 = 24
 
+// AgentRunWaitFeatureLevel is the feature level of an agent run that waits.
+// When the agent of a run, or the server, already has as many runs going at
+// once as it may, a host of this level keeps the run in line: agent.run and
+// agent.result answer with Status AgentRunWaiting and a Place, and the run
+// starts by itself when a place is free. It adds no manifest field. An add-on
+// that does not declare the level never sees the state: the host refuses its
+// run at once, with a text that names the agent, as before. An add-on that
+// works with both declares the level and treats "waiting" like "running".
+const AgentRunWaitFeatureLevel uint64 = 28
+
 // ViaUI is the ActionEvent.Via of an action that the person clicked in the
 // web chat.
 const ViaUI = "ui"
@@ -122,12 +132,24 @@ type DelegationView struct {
 	// Inbox says that the person allowed InboxPostOp. A host of
 	// InboxFeatureLevel always sends it; nil says the host is older.
 	Inbox *bool `json:"inbox"`
+	// ChatExport says that the host has WorkspaceExportChatOp and that this
+	// add-on is granted it. A host of FileHandoffFeatureLevel always sends
+	// it; nil says the host is older.
+	ChatExport *bool `json:"chatExport"`
+	// MessageFiles says that the host takes NotifyRequest.Files and
+	// ConversationPostRequest.Files. Sent as ChatExport is.
+	MessageFiles *bool `json:"messageFiles"`
 	// Connections are the connections the person chose for the add-on's
 	// messages, each with the purposes it carries; an empty list of purposes
 	// carries every purpose (a choice made before purposes existed). A host
 	// of AgentSetupFeatureLevel always sends it, empty when there is none;
 	// nil says the host is older.
 	Connections []DelegationConnection `json:"connections"`
+	// RunsPerHour and RunsAtOnce are the limits the host applies to the
+	// agent runs of this delegation now (the person sets them in the
+	// settings). Zero says the host is older and does not tell.
+	RunsPerHour int `json:"runsPerHour,omitempty"`
+	RunsAtOnce  int `json:"runsAtOnce,omitempty"`
 }
 
 // DelegationConnection is one connection of a delegation as an add-on may
@@ -143,6 +165,16 @@ type DelegationConnection struct {
 // NotifyRequest.Purpose and takes AgentRunRequest.AgentRole
 // (AgentSetupFeatureLevel).
 func (v DelegationView) SupportsPurposes() bool { return v.Connections != nil }
+
+// SupportsChatExport reports whether the add-on may call
+// WorkspaceExportChatOp: the host has it and granted it.
+func (v DelegationView) SupportsChatExport() bool { return v.ChatExport != nil && *v.ChatExport }
+
+// SupportsMessageFiles reports whether the host takes the files of a message
+// (FileHandoffFeatureLevel).
+func (v DelegationView) SupportsMessageFiles() bool {
+	return v.MessageFiles != nil && *v.MessageFiles
+}
 
 // SupportsInbox reports whether the host has InboxPostOp.
 func (v DelegationView) SupportsInbox() bool { return v.Inbox != nil }
@@ -174,6 +206,15 @@ type DelegationAgentRef struct {
 	// Roles are the declared roles (capabilities.delegation.agentRoles) that
 	// the person gave this agent.
 	Roles []string `json:"roles,omitempty"`
+	// RunsAtOnce is the limit of runs of this agent at once that its owner set
+	// on the agent (AgentRunWaitFeatureLevel), omitted when the agent has none.
+	// The host applies it to every run of the agent, whoever starts it; the
+	// server's own limit may be lower.
+	RunsAtOnce int `json:"runsAtOnce,omitempty"`
+	// Limit is the resources of the calling add-on that this agent may use
+	// (AgentScopeFeatureLevel). Nil means the agent has no limit for it. The
+	// limit of another add-on is never shown.
+	Limit *AgentLimit `json:"limit,omitempty"`
 }
 
 // ToolsKnown reports whether the host says which tools the agent has.
@@ -231,6 +272,12 @@ type NotifyRequest struct {
 	Text             string          `json:"text"`
 	Actions          []MessageAction `json:"actions,omitempty"`
 	ExpiresInSeconds int             `json:"expiresInSeconds,omitempty"`
+	// Files are sent after the text (FileHandoffFeatureLevel).
+	Files []MessageFile `json:"files,omitempty"`
+	// ResourceID narrows the choice of connections to the ones whose agent
+	// lists this resource (AgentScopeFeatureLevel). It never adds a
+	// connection: when none lists it, the message goes as without it.
+	ResourceID string `json:"resourceId,omitempty"`
 }
 
 // NotifyResult is the result of ConnectorNotifyOp. Queued says that the
@@ -244,6 +291,8 @@ type NotifyResult struct {
 	Buttons      bool   `json:"buttons"`
 	Connections  int    `json:"connections,omitempty"`
 	Inbox        bool   `json:"inbox,omitempty"`
+	// Files is one result per file of the request, in the same order.
+	Files []MessageFileResult `json:"files,omitempty"`
 }
 
 // Validate checks a notify request and fills the default expiry.
@@ -254,8 +303,14 @@ func (r *NotifyRequest) Validate() error {
 	if r.Purpose != "" && !ValidDelegationKey(r.Purpose) {
 		return errors.New("purpose must be the id of one of the add-on's notifyPurposes")
 	}
+	if r.ResourceID != "" && !namespace.MatchString(r.ResourceID) {
+		return errors.New("resourceId must be a resource id")
+	}
 	if !notifyText(r.Text) {
 		return fmt.Errorf("text must be 1 to %d characters without control characters", MaxNotifyText)
+	}
+	if err := validateMessageFiles(r.Files); err != nil {
+		return err
 	}
 	if len(r.Actions) > MaxMessageActions {
 		return fmt.Errorf("actions: at most %d", MaxMessageActions)
@@ -518,6 +573,10 @@ func (r AgentResultRequest) Validate() error {
 // The states of an agent run.
 const (
 	AgentRunRunning = "running"
+	// AgentRunWaiting is a run that waits for a free place of its agent
+	// (AgentRunWaitFeatureLevel). It is not over: it goes on as AgentRunRunning
+	// once a place is free.
+	AgentRunWaiting = "waiting"
 	AgentRunDone    = "done"
 	AgentRunFailed  = "failed"
 	AgentRunStopped = "stopped"
@@ -533,6 +592,9 @@ type AgentRunResult struct {
 	Status     string `json:"status"`
 	Reply      string `json:"reply,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+	// Place is the place of a waiting run in line: 1 starts next. Only with
+	// Status AgentRunWaiting.
+	Place int `json:"place,omitempty"`
 }
 
 // ChatResult is the result of ModelChatOp: the first choice of the answer.
@@ -715,7 +777,7 @@ type ConversationView struct {
 }
 
 // ConversationPostRequest is the argument object of ConversationPostOp. Text,
-// Actions and ExpiresInSeconds are those of NotifyRequest. Delegation may be
+// Actions, ExpiresInSeconds and Files are those of NotifyRequest. Delegation may be
 // left out during a request of the person.
 type ConversationPostRequest struct {
 	Delegation       string          `json:"delegation,omitempty"`
@@ -723,6 +785,7 @@ type ConversationPostRequest struct {
 	Text             string          `json:"text"`
 	Actions          []MessageAction `json:"actions,omitempty"`
 	ExpiresInSeconds int             `json:"expiresInSeconds,omitempty"`
+	Files            []MessageFile   `json:"files,omitempty"`
 }
 
 // Validate checks the request and fills the default expiry.
@@ -730,7 +793,7 @@ func (r *ConversationPostRequest) Validate() error {
 	if !ValidConversationHandle(r.Conversation) {
 		return errors.New("conversation must be a handle that conversation.get returned")
 	}
-	n := NotifyRequest{Delegation: r.Delegation, Text: r.Text, Actions: r.Actions, ExpiresInSeconds: r.ExpiresInSeconds}
+	n := NotifyRequest{Delegation: r.Delegation, Text: r.Text, Actions: r.Actions, ExpiresInSeconds: r.ExpiresInSeconds, Files: r.Files}
 	if err := n.Validate(); err != nil {
 		return err
 	}
@@ -747,4 +810,6 @@ type ConversationPostResult struct {
 	Notification string `json:"notification"`
 	Queued       bool   `json:"queued"`
 	Buttons      bool   `json:"buttons"`
+	// Files is one result per file of the request, in the same order.
+	Files []MessageFileResult `json:"files,omitempty"`
 }

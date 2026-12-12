@@ -32,7 +32,7 @@ description. `patch` ignores all of it.
 | `0006-server-prompt-cache-disk.patch` | Backport of ggml-org/llama.cpp#32303 (open): a disk tier under the RAM prompt cache, `cache_disk_path` and `cache_disk_max_size_mib`. Rebased on the pin (`server_prompt::lora` instead of `lora_changed`; the startup lora config is `server_prompt_cache::lora_disk`). Tests, README and the Python test of the pull request are left out. Drop it when the pin contains #32303. |
 | `0007-prompt-cache-disk-localai.patch` | LocalAI hooks on 0006: cache namespaces (a salt in the prefix hash chain), zero-retention prompts kept off disk, the writer thread, the bounded save on unload, retention (ttl, namespace quota), free-space watermarks, the read-or-recompute gate and fewer checkpoints per file. See "Disk prompt cache" below. |
 | `0008-llguidance-template-grammars.patch` | The grammars llama.cpp generates (chat-template tool calls, a response format next to tools) run on llguidance when `common_params_sampling::grammar_llguidance` is set: the GBNF is translated to llguidance Lark at sampler creation, the lazy triggers are kept, and the request falls back to GBNF when translation, compilation or llguidance fails, or when llguidance rejects a sampled token that GBNF accepts. `grpc-server.cpp` sets the field when `grammar_engine` is `llguidance` (`template_grammars_on_llguidance`, `grammar_engine.h`). Rules below. |
-| `0010-cuda-mmq-stream-k-column-order.patch` | Backport of ggml-org/llama.cpp#32921 (open): MMQ stream-k walks the column tiles outermost when a block gets several tiles (NVIDIA, dense, J == 128), so blocks that read the same rows of x share them in L2. Test cases left out. Drop it when the pin contains #32921. On by default only on GB10 (DGX Spark); `LLAMA_LOCALAI_MMQ_STREAM_K_ORDER=0`, or the model option `localai_mmq_stream_k_order:false`, runs the upstream code everywhere, and `LLAMA_LOCALAI_MMQ_STREAM_K_ORDER=1`, or `localai_mmq_stream_k_order:true`, runs it on every NVIDIA GPU. Rules below. |
+| `0010-cuda-mmq-stream-k-column-order.patch` | The pin contains ggml-org/llama.cpp#32921 (MMQ stream-k walks the column tiles outermost when a block gets several tiles, J == 128), which upstream limits to GB10 at compile time and at launch. This patch is only the LocalAI part on top of it: the runtime switch, and the removal of the compile-time GB10 limit so that the switch can turn the order on for every NVIDIA GPU. Drop it when upstream has an equivalent switch. On by default only on GB10 (DGX Spark); `LLAMA_LOCALAI_MMQ_STREAM_K_ORDER=0`, or the model option `localai_mmq_stream_k_order:false`, runs the upstream code everywhere, and `LLAMA_LOCALAI_MMQ_STREAM_K_ORDER=1`, or `localai_mmq_stream_k_order:true`, runs it on every NVIDIA GPU. Rules below. |
 | `0011-gemma4-thinking-off-after-tool.patch` | Gemma 4 with thinking off: after a tool result the template adds no generation prompt, so nothing closes the thought channel and the answer was parsed as reasoning (LocalAI #13613). `common/parsers/gemma4.cpp` appends the empty closed channel (`<\|channel>thought\n<channel\|>`) there, as the template does for a new model turn. Thinking on is unchanged. `gemma4_thinking_check.cpp` checks it against the template of the tree (ctest and `llg-template-check.sh`). Drop it when the pin does the same. |
 | `0012-cuda-fa-mma-ncols2-head-padding.patch` | Backport of ggml-org/llama.cpp#31641 (open): from 32 tokens up, the MMA flash attention kernel picks the `ncols2` that pads the GQA ratio least (ratios 5, 6, 9, 12). Test cases left out. Drop it when the pin contains #31641. On by default only on GB10 (DGX Spark); `LLAMA_LOCALAI_FA_NCOLS2=0`, or the model option `localai_fa_ncols2:false`, runs the upstream code everywhere, and `LLAMA_LOCALAI_FA_NCOLS2=1`, or `localai_fa_ncols2:true`, runs it on every NVIDIA GPU. Rules below. |
 | `0014-cuda-mmvq-pdl-weight-staging.patch` | CUDA, Hopper and newer: the quantized mat-vec kernel (MMVQ) prefetches its weight rows into L2 before it waits for the previous kernel (PDL), and lets the next kernel launch once it has read its inputs. Weights only, bit-identical results. New header plus small hooks; `LLAMA_LOCALAI_PDL_STAGE=0`, or the model option `localai_pdl_stage:false`, runs the upstream code. Rules below. |
@@ -47,6 +47,7 @@ description. `patch` ignores all of it.
 | `0023-cuda-mmvq-small-k-row-bounds.patch` | The row-bounds fix of ggml-org/llama.cpp#33019 (open), without its speed change: the single-token quantized mat-vec kernel guards a partial last row block with the row count, not with the output column stride, so `MUL_MAT_ID` no longer writes into the next expert's output or past the buffer. No switch. Drop it when the pin contains a fix. Rules below. |
 | `0024-cuda-mmvq-split-gate-weights.patch` | The gate/up read split of ggml-org/llama.cpp#33019 (open): with short rows (`small_k`) the fused mat-vec kernel reads the gate weights in a loop of their own. Bit-identical. Runs by default on NVIDIA Thor only (compute capability 11.0, shared memory); `LLAMA_LOCALAI_SPLIT_GATE=0` or the model option `localai_split_gate:false` turns it off, `LLAMA_LOCALAI_SPLIT_GATE=1` or `localai_split_gate:true` turns it on for every GPU that has the kernel. Thor decode 3% to 4% faster, no change on GB10; the discrete-GPU numbers are the pull request's, not measured by LocalAI. | Drop when the pin contains #33019. |
 | `0025-cuda-mmvq-small-k-inclusive.patch` | The `<=` cutoff of the first revision of #33019: rows exactly at the short-row limit also take the `small_k` mat-vec kernel. Bit-identical. Needs 0023. Runs by default on NVIDIA Thor only; `LLAMA_LOCALAI_SMALL_K_INCLUSIVE=0` or the model option `localai_small_k_inclusive:false` turns it off, `LLAMA_LOCALAI_SMALL_K_INCLUSIVE=1` or `localai_small_k_inclusive:true` turns it on for every GPU that has the kernel. Thor decode up to 18% faster, 1% to 3% slower on GB10. | Drop when upstream takes the same cutoff, or the pin retunes it for Thor. |
+| `0026-cuda-mmvq-thor-geometry.patch` | **Changes output: results can differ from upstream in the last bits (the sum of a row is added in another order).** CUDA, NVIDIA Thor: the quantized mat-vec kernel (MMVQ) runs a block of 1 or 2 warps on 4 rows, not 4 warps on one row, for one token of an expert matmul (`MUL_MAT_ID`, rows up to 2048 long) and for 1 to 3 columns of the dense matmuls with at least 2048 rows (Q6_K, Q8_0; 1 warp up to 2048 long, 2 warps up to 4096). Q5_K, Q6_K and Q8_0 only. Runs by default on NVIDIA Thor only (compute capability 11.0, shared memory); `LLAMA_LOCALAI_MMVQ_GEOM=0` or the model option `localai_mmvq_geom:false` turns it off, `LLAMA_LOCALAI_MMVQ_GEOM=1` or `localai_mmvq_geom:true` turns it on for every NVIDIA GPU. Measured on GB10 and not turned on there: forced on, plain decode is 2 to 4% slower. Drop it when upstream takes a geometry of this kind for Thor. Rules below. |
 | `0040-hip-rdna35-q6k-mmq.patch` | HIP on RDNA3.5 (gfx115x): Q6_K matrix multiplications with 257 to 512 columns run on MMQ instead of dequantize + hipBLAS. `LLAMA_LOCALAI_RDNA35_Q6K_MMQ=0`, or the model option `localai_rdna35_q6k_mmq:false`, runs the upstream code. Rules below. |
 | `0041-hip-rdna35-fa-wmma-nogqa.patch` | HIP on RDNA3.5: prompt flash attention for models without GQA runs on the WMMA kernel instead of the tile kernel. `LLAMA_LOCALAI_RDNA35_FA_WMMA_NOGQA=0`, or the model option `localai_rdna35_fa_wmma_nogqa:false`, runs the upstream code. Rules below. |
 | `0060-fit-report.patch` | A record of what the memory fit (`--fit`, `common/fit.cpp`) decided: status, the reason when it gave up, `n_gpu_layers` and the context before and after, in `common_params::localai_fit`. `grpc-server.cpp` returns it with the load result (`fit_report.h`). Changes no decision. Rules below. |
@@ -67,6 +68,10 @@ description. `patch` ignores all of it.
 | `0091-moe-cache-preload.patch` | MoE cache, fill at load: at the end of the warmup of `common_init_from_params`, with a MoE cache on, one batch of 512 tokens runs with usage counting on. The copy callback counts the experts each layer selects and, once a layer's experts are on the device for the batch, copies the most used ones (the slots of the group divided by its layers) into the cache, device to device. The fill reads nothing more from the model file. Same output. On by default when a MoE cache is on; no effect without one. `LLAMA_LOCALAI_MOE_CACHE_PRELOAD=0`, or the model option `localai_moe_cache_preload:false`, leaves the cache empty at load as before. Rules below. |
 | `0092-cuda-mmq-fused-gate-up-iq.patch` | CUDA, MoE with IQ2 or IQ3 experts: the gate and up matmuls and the GLU of a layer run as one fused MMQ kernel for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, as upstream does for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS and NVFP4. The five tile loaders take their rows through `ggml_cuda_mmq_x_row`, and `ggml_cuda_mmq_fusion_supported` lists the types. One expert sort and one activation quantization instead of two, and no GLU kernel. On GB10, Qwen3.8 Flash-Next IQ3_XXS read 3.9K and 5.8K token prompts 2.5% to 2.8% faster at ubatch 2048 and 4.0% to 4.8% at 4096; decode and streamed prompts did not change. The sum of each output is made in one block, so the last digits can differ from the unfused path. On by default on NVIDIA CUDA; `LLAMA_LOCALAI_MMQ_FUSED_IQ=0`, or the model option `localai_mmq_fused_iq:false`, runs the upstream path. Drop it when the pin fuses these types. Rules below. |
 | `0094-cuda-fa-q4-0-sparse-rows.patch` | Backport of ggml-org/llama.cpp#34075 (open): `ggml_get_to_fp16_rows_cuda` gets a q4_0 row converter, the contract of the q8_0 one of #33682 (in the pin). The sparse flash attention decode of the qwen4exp layers (the `n_kv_max` hint) then converts only the listed rows of a q4_0 K/V cache to f16 and takes the sparse MMA kernel, where it took the dense vec kernel that reads every cell. Test cases of the pull request left out. On GB10, Qwen3.8 Flash-Next IQ3_XXS with q4_0 K/V decoded 10% faster at a 32K context and 21% faster at 64K; short contexts did not change. The kernel is not bit-identical to the dense one: a long greedy answer can diverge after a few dozen tokens. On by default on NVIDIA CUDA; `LLAMA_LOCALAI_FA_Q4_0_ROWS=0`, or the model option `localai_fa_q4_0_rows:false`, runs the upstream path. Drop it when the pin contains #34075. Rules below. |
+| `0093-spec-ngram-auto.patch` | N-gram drafting by default, with a self-off rule: with automatic drafting on (`spec_auto`), no draft model and no MTP, the server drafts from the text itself (ngram-simple, upstream limits). A drafter that reads only the token history runs in the decode thread (the hand-over to the queue worker cost 1% to 3% of a step where nothing was drafted). `ngram_gate.h` times decode steps by streams and batch size, charges each drafting slot its share of what a verify costs all streams, cuts drafts to the length that pays, stops a slot whose drafts do not pay (probes of 4 tokens, one slot per step, after 8 to 64 steps), and tests the whole mode against plain steps for each number of streams from two. A mixture-of-experts model drafts while one stream decodes (`spec_max_streams` 1 unless the model sets it); one that streams its experts (a MoE cache) gets the drafter only with a single slot. Same output: the target verifies every token. On by default; no effect with a draft model, MTP or `spec_mode:off`. `LLAMA_LOCALAI_NGRAM_AUTO=0`, or the model option `localai_ngram_auto:false`, restores upstream behaviour. Rules below. |
+| `0095-dflash2-attn-mix-tap.patch` | DFlash2 drafter for Qwen4-35B-A3B: the target layers it reads are tapped at the gated attention pre-mix (`attn_mix.cur`), the tensor the drafter was trained on, instead of the plain mean of the hyper-connection streams. Same layers, same extraction path; about 15 lines in `src/models/qwen4exp.cpp`. Ideas of ggml-org/llama.cpp#33695 and #33879 (both open), without their other parts. On Thor, code drafts of 7 were accepted at a mean length of 5.0 instead of 3.5, and 92 instead of 65 tokens per second. On by default; `LLAMA_LOCALAI_DFLASH_TAP=mean` taps the stream mean as upstream (no model option). Drop it when the pin contains #33695 or #33879. Rules below. |
+| `0096-cuda-lightning-indexer-small-tile.patch` | **Changes output: greedy results can differ from upstream (keys rounded to half precision for batches of 2 to 7 tokens); seen on GB10 with MTP at 8K and 100K.** Backport of ggml-org/llama.cpp#33993 (open): for 2 to 7 tokens (a speculative verify window, several decoding sequences) the 4-head lightning indexer of the qwen4exp layers runs the tile kernel, which reads the keys once for several tokens. The prompt path does not change. On Thor, Qwen4-35B-A3B decoding 4 or 6 sequences at a 32K context was 2.6% to 4.8% faster, and 4 sequences at 100K 11% faster; with MTP, one stream, 0% to 1.6%. Runs by default on NVIDIA GB10 and Thor; `LLAMA_LOCALAI_LI_SMALL_TILE=0` or the model option `localai_li_small_tile:false` turns it off, `LLAMA_LOCALAI_LI_SMALL_TILE=1` or `localai_li_small_tile:true` turns it on for every GPU. On GB10, 6 sequences decoded 5% faster at 32K and 34% faster at 100K, 4 sequences 18% faster at 100K. Drop it when the pin contains #33993. Rules below. |
+| `0097-cuda-hc-norm-fusion.patch` | CUDA, prompts of 32 tokens or more, models with hyper-connection residual streams (qwen4exp): the RMS_NORM and MUL in front of each mix are not run. The matmul quantises its input straight from the raw stream and the DSV4_HC_PRE computes the norm again. Same arithmetic, bit-identical output. On GB10, Qwen4-35B-A3B read 4K, 16K and 100K token prompts 4% to 5% faster; on Thor, 4K and 16K prompts about 2% faster. Runs by default on NVIDIA GB10 and Thor; `LLAMA_LOCALAI_HC_NORM=0` or the model option `localai_hc_norm:false` turns it off, `LLAMA_LOCALAI_HC_NORM=1` or `localai_hc_norm:true` turns it on for every NVIDIA GPU. Rules below. |
 
 ## Runtime switches
 
@@ -82,8 +87,8 @@ checks the row), the hint translations of the model editor and a row in the
 switches table of `docs/content/models/engine-settings.md`.
 
 An option is a bool: `true` writes `1` and `false` writes `0`. Most switches
-are on when unset, so `false` is the only useful value. 0010, 0012, 0016, 0024 and 0025
-are `auto` when unset (on only where they measured faster), so `true` forces
+are on when unset, so `false` is the only useful value. 0010, 0012, 0016, 0024, 0025, 0026, 0096
+and 0097 are `auto` when unset (on only where they measured faster), so `true` forces
 them on and `false` off. 0014 also reads `2` from the environment, which the option never writes.
 
 After a load the backend reports what each switch does on the model's
@@ -143,8 +148,8 @@ LocalAI has no gain measured there for 0012.
 | N1 | `localai_fa_ncols2_enabled(cc)` in `ggml_cuda_flash_attn_ext_mma_f16_get_ncols2` (`fattn.cu`) | Off: the added rule is skipped and `ncols2` is the upstream one. |
 | N2 | `#include "localai-fa-ncols2.cuh"` above that function | The switch. |
 
-With the switch off, 0010 walks the tiles in the upstream order with the same
-arithmetic, but the kernel source is the pull request's: the tile index decode
+With the switch off, 0010 walks the tiles in the old upstream order with the same
+arithmetic, but the kernel source is the pull request's (now in the pin): the tile index decode
 is a template function, the kernels take one more argument, and the stream-k
 fixup kernel picks the order with a runtime branch outside the tile loop.
 
@@ -421,6 +426,12 @@ separate small fix-up patch after them.
 0080 is rebased, not byte-identical to the pull request: the pin added a
 `pos_invariant` argument to `get_model` in `tests/test-llama-archs.cpp`, so
 the new argument of the pull request now follows it.
+
+The pin also looks up and fills the MoE cache within the graph for ubatches of
+up to 8 tokens (`in_graph`, `LLAMA_MOE_CACHE_IN_GRAPH`). That path reads the
+experts from host memory, so 0080 keeps it off for a group with a host cache
+(`file_backed`, `--moe-cache-host-mib`): those experts are read from the GGUF
+files and the host tier keeps its own lookup, as before the bump.
 
 What 0080 does when `moe_cache_host_size` is above 0:
 
@@ -1105,8 +1116,8 @@ passthrough flag. Without any of them the mode is `auto` (`spec_auto`).
 sets the limit (`serving_policy::auto_draft_ceiling`): 16 for a draft model,
 6 with `spec_p_min` 0.75 for MTP, 16 for the DFlash family (upstream clamps it
 to the block size minus 1); n-gram types keep their own limits. Unless the
-model sets `spec_max_streams`, automatic mode sets it to 1 for MTP and to 0
-(never pause) for the other drafters. The decision
+model sets `spec_max_streams`, automatic mode sets it to 0 (never pause) for
+every drafter. The decision
 goes back to LocalAI as the `drafting` member of the load's engine defaults.
 The patch is not involved: the fields stay plain bools.
 
@@ -1275,6 +1286,64 @@ target batch runs whether the policy drafts or not, which only
 multi-stream loss is the cost of the plan itself (a greedy pass over up to
 512 draft positions per step, each with an interpolation scan of the cost
 table); profile it before turning the default on for n-gram drafting.
+
+### Many streams (automatic mode, drafters that cannot catch up)
+
+MTP, EAGLE3 and the DFlash family read the target's hidden states, so a rest
+costs 32 steps of wake. From `multi_streams` (2) decoding streams they do not
+use the arms above. Automatic mode drafts a fixed `multi_len` (3) tokens and
+measures only its break-even: with `a` accepted tokens per slot and step, `t_d`
+the step time with drafts (drafter included) and `t_p` without, drafting stays
+while `(1 + a) * t_p / t_d >= 1.03`. It measures `a` and `t_d` in windows of 16
+steps, `t_p` in 8 plain steps (again every 1,024 drafting steps). When drafting
+loses it decodes plain for 32 steps, doubling up to 512, then tries again. The
+drafter keeps processing the batches in the plain steps. State is kept per
+number of streams (the buckets of `slot_bucket`). One stream keeps the arms. A
+`spec_n_max` the user sets is the length on this path too
+(`common_params::spec_auto_len`), under the same test.
+
+On that path MTP also drafts with `p_min` 0 when Automatic chose the `p_min`
+(`common_params::spec_auto_p_min`; a `p_min` of the model or the request
+stays). At 4 streams on Thor, Qwen4-35B-A3B, drafts of 3: `p_min` 0 gave
+121 / 184 / 186 tokens/s (prose / code / edit), `p_min` 0.75 gave
+71 / 123 / 147, plain 112 / 113 / 105.
+
+Since this path guards itself, `auto_draft_ceiling` no longer pauses MTP above
+one stream (`max_streams` 0). One exception (`auto_keeps_mtp_pause`): a model
+that sets `spec_p_min` above 0, as most gallery MTP entries do, keeps the pause
+unless it sets `spec_max_streams`. Through the gRPC backend on Thor, 8 streams,
+`spec_p_min:0.75` unpaused gave 98 / 120 tokens/s (prose / code) against 140
+plain: the guard fell back to plain, but each trial step cost 204 to 220 ms
+against 56. `spec_max_streams`, `spec_mode` `fixed` or `off`
+and `spec_type:none` still apply.
+
+Measured on GB10, Qwen4-35B-A3B, plain llama-server with the series, `-np 16`,
+greedy, 256 new tokens, aggregate tokens/s, median of 2 runs per cell, change
+against the previous default (MTP paused above one stream; DFlash2 on the
+arms):
+
+| Drafter | cell | 1 stream | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|---|
+| MTP | prose | +8% | +21% | +10% | -5% | +3% |
+| MTP | code | +11% | +57% | +59% | +28% | +37% |
+| MTP | edit | +19% | +89% | +84% | +68% | +61% |
+| DFlash2 | prose | -6% | +1% | +5% | +0% | +2% |
+| DFlash2 | code | +7% | +18% | +14% | +4% | +18% |
+| DFlash2 | edit | +3% | +17% | +3% | +0% | -2% |
+
+One stream is unchanged code, so its column shows the run-to-run spread of
+the arms. Against plain decoding, the worst cell of the new default is prose
+at 8 streams (MTP -7%) and at 16 (DFlash2 -5%).
+
+On Jetson Thor (one run per cell) MTP on the same model gained +28% to +73%
+on code and edit at 2 and 4 streams with prose at -4% to +11%, and a dense
+Qwen3.8-27B with an MTP head gained +74% to +167% at 4 streams and +12% to
++75% at 8, one stream unchanged.
+
+Ornith-1.5-35B-A3B Q8_0 is the model where MTP unpaused under the arms lost
+(-6% on prose at 8 streams on GB10). On Thor, 2 runs, new against previous
+default at 4 and 8 streams: prose +4% and -4%, code +22% and +8%, edit +36%
+and +18%. EAGLE3 was not measured.
 
 Drop 0017 when upstream chooses the draft length from measured cost
 (ggml-org/llama.cpp#27210 adaptive MTP depth, #33352 adaptive n-gram and
@@ -2422,6 +2491,180 @@ Why Thor only: GB10 gains nothing from the split and loses 1% to 3% with the
 cutoff. Discrete cards stay on the upstream code because LocalAI has not
 measured one.
 
+## Rules for 0026 (MMVQ launch geometry on Thor)
+
+**This patch changes output: results can differ from upstream in the last bits
+(the sum of a row is added in another order).**
+
+Status: **carried for Thor only.** It is faster on NVIDIA Thor. On GB10 it was
+measured and not turned on: forced on, plain decode is slower (see "Measured on
+GB10"). GB10 has its own row in the mat-vec table at the pin (a doubled warp
+count for one column, and a weight prefetch that only runs on GB10). The
+numbers up to that subsection are from Thor.
+
+Scope: the single-column and few-column quantized mat-vec kernel (MMVQ), CUDA,
+types Q5_K, Q6_K and Q8_0. Thor uses the generic table at the pin (4 warps, one
+row per block for one column; 4 warps and 2 rows for 2 to 4 columns). The
+patch gives the kernel two template parameters (fixed warps and rows, 0 keeps the
+table) and launches it with a block of 1 or 2 warps and 4 rows for these shapes:
+
+| Shape | Types | Warps | Rows per block |
+|---|---|---|---|
+| `MUL_MAT_ID`, one token, row length up to 2048 | Q5_K, Q6_K, Q8_0 | 1 | 4 |
+| `MUL_MAT`, 1 to 3 columns, at least 2048 rows, row length up to 2048 | Q6_K, Q8_0 | 1 | 4 |
+| `MUL_MAT`, 1 to 3 columns, at least 2048 rows, row length up to 4096 | Q6_K, Q8_0 | 2 | 4 |
+
+Other shapes, 4 or more columns (MMQ takes over there) and the grouped
+`MUL_MAT_ID` kernels for 2 or more tokens (0016 and the upstream kernel) keep
+their geometry. The row of a matmul is added in another order (fewer warps add
+up the partial sums), so the last bit of a result can differ from upstream.
+
+| Hook | Anchor (grep) | What it does |
+|---|---|---|
+| K1 | `localai_nwarps` in `mmvq.cu` | Two template parameters of `mul_mat_vec_q` and its `__launch_bounds__`: fixed warps and rows (0 = the table). |
+| L1 | `localai_mmvq_geom_launch<type>` in `mul_mat_vec_q_switch_ncols_dst` | Launches the kernel with the fixed geometry and returns, or returns false and the upstream code runs. It sits after the 0016 and `moe` branches. |
+| H1 | `localai-mmvq-geom.cuh` | The switch (`localai_mmvq_geom_enabled`) and the shape rule (`localai_mmvq_geom_nwarps`). 0090 reports the switch. |
+| H2 | `localai-mmvq-geom-launch.cuh` | The launcher. It includes the kernel, so only `mmvq.cu` includes it. |
+
+Default: unset runs it on Jetson Thor only (compute capability 11.0 and a
+device of type IGPU, as 0024 and 0025), `0` runs the upstream geometry, `1` runs
+it on every NVIDIA GPU. The report of 0090 says `on` or `off` per device.
+
+Upstream invariants: `mul_mat_vec_q` takes `nwarps` and `rows_per_cuda_block`
+from `calc_nwarps` and `calc_rows_per_block`, the shared array
+`tmp_shared[nwarps-1][ncols][rows][warp]` stays under 48 KiB for these shapes
+(at most 2 warps, 4 rows, 3 columns), and `ggml_cuda_kernel_launch` takes the
+kernel as a function pointer. Check all three after a bump, and check that
+upstream has not added a Thor row to the table.
+
+Measured on Thor with `test-backend-ops perf` (the weights fit the L2 cache, so
+this shows the latency of the kernel, not its bandwidth), microseconds per
+call, the table geometry against 1 warp and 4 rows (`2/4` is 2 warps, 4 rows),
+one run per cell, shapes of Qwen4-35B-A3B (hidden 2048, 256 experts, 8 used,
+expert rows 512 and 2048):
+
+| Case | Columns | Table | New |
+|---|---|---|---|
+| `MUL_MAT_ID` Q5_K, 512 rows, row length 2048 | 1 | 22.4 | 19.2 |
+| `MUL_MAT_ID` Q5_K, 2048 rows, row length 512 | 1 | 50.0 | 23.3 |
+| `MUL_MAT_ID` Q6_K, 512 rows, row length 2048 | 1 | 23.7 | 21.4 |
+| `MUL_MAT_ID` Q6_K, 2048 rows, row length 512 | 1 | 64.6 | 23.4 |
+| `MUL_MAT_ID` Q8_0, 512 rows, row length 2048 | 1 | 38.0 | 21.9 |
+| `MUL_MAT_ID` Q8_0, 2048 rows, row length 512 | 1 | 37.1 | 23.9 |
+| `MUL_MAT` Q6_K, 12288 rows, row length 2048 | 1 / 2 / 3 | 60.8 / 81.2 / 100.9 | 52.6 / 62.1 / 74.5 |
+| `MUL_MAT` Q6_K, 8192 rows, row length 2048 | 1 / 2 / 3 | 40.2 / 55.1 / 68.1 | 36.1 / 43.0 / 51.4 |
+| `MUL_MAT` Q6_K, 2048 rows, row length 4096 (`2/4`) | 1 / 2 / 3 | 25.5 / 25.8 / 31.2 | 19.8 / 23.7 / 27.4 |
+| `MUL_MAT` Q8_0, 8192 rows, row length 256 | 1 / 2 / 3 | 16.5 / 26.5 / 29.8 | 9.1 / 11.6 / 13.8 |
+| `MUL_MAT` Q8_0, 2048 rows, row length 512 | 1 / 2 / 3 | 6.5 / 9.6 / 10.5 | 5.7 / 6.6 / 7.3 |
+| `MUL_MAT` Q8_0, 2048 rows, row length 4096 (`2/4`) | 1 / 2 / 3 | 25.4 / 25.6 / 30.4 | 22.2 / 22.0 / 24.8 |
+
+Where the geometry is not used, the sweep of 1, 2, 4 and 8 warps with 1, 2 and 4
+rows per block found no gain, or a loss: Q8_0 with 260 rows and row length 8192
+(1 warp is 2 to 4 times slower), Q6_K with 512 or 64 rows (up to 20% slower),
+and every setting with 8 warps (2 to 4 times slower). 4 warps with 4 rows
+matches the table. From 4 columns the kernel is not used on Thor (MMQ), and every
+setting gives the same time. The grouped expert kernel for 2 or more tokens is
+not reached by the sweep.
+
+Measured end to end on Thor, `iBalanced-v2` Qwen4-35B-A3B (Q5_K and Q6_K
+experts, Q6_K and Q8_0 dense), `llama-bench -ngl 99 -fa 1 -ub 2048 -n 128 -p 2,3,4
+-r 3`, 3 alternated rounds, medians, tokens per second (switch off against unset):
+
+| Cell | Off | On | Change | Range of both |
+|---|---|---|---|---|
+| tg128 | 54.64 | 58.41 | +6.9% | 54.6 to 55.0, 58.3 to 58.5 |
+| pp2 | 71.18 | 77.64 | +9.1% | 71.1 to 72.2, 77.6 to 77.7 |
+| pp3 | 93.32 | 100.13 | +7.3% | 93.0 to 93.6, 99.7 to 100.5 |
+| pp4 | 110.87 | 111.01 | +0.1% | 110.4 to 111.3, 110.7 to 111.3 |
+
+Parts (a build with a runtime override instead of the final patch): the
+expert part alone gave +2.3% (tg128) and the dense part alone +2.2% (tg128), +6.7%
+(pp2), +9.9% (pp3).
+
+`llama-server -np 1 -c 16384 -fa on`, temperature 0, 256 tokens, 3 prompts (code,
+prose, question), 3 alternated rounds each, tokens per second:
+
+| Mode | Prompt | Off | On | Change |
+|---|---|---|---|---|
+| plain | code | 52.09 | 56.28 | +8.0% |
+| plain | prose | 52.16 | 55.78 | +6.9% |
+| plain | question | 52.33 | 55.13 | +5.4% |
+| MTP, 3 drafts | code | 75.32 | 76.12 | +1.1% |
+| MTP, 3 drafts | prose | 57.46 | 57.44 | 0.0% |
+| MTP, 3 drafts | question | 79.72 | 80.77 | +1.3% |
+
+The MTP gain is small because most of a verify window is the expert matmul for 2
+to 4 tokens, which this patch does not change. Acceptance is identical with the
+switch on and off (1398 of 2319 drafts).
+
+Exactness: `test-backend-ops test -o MUL_MAT,MUL_MAT_ID` passes 4401 of 4401 cases
+with the switch on and off. Greedy output is identical with and without the
+switch in the 3 MTP runs, and **differs in the 3 plain-decode runs** (after 9,
+283 and 566 characters, at a token where two choices were close): the sum of a
+row is added in another order. Each setting repeats itself exactly across
+rounds. No perplexity run was made. The owner decides whether a change in the
+last bit of a kernel result is acceptable before this is carried by default.
+
+### Measured on GB10
+
+Same pin and series, built for `121a-real`, one binary,
+`LLAMA_LOCALAI_MMVQ_GEOM=0` (off) against `1` (on), with the model, commands and
+prompts of the Thor runs. 3 alternated rounds, medians, tokens per second:
+
+| Cell | Off | On | Change | Range off | Range on |
+|---|---|---|---|---|---|
+| `llama-bench` tg128 | 64.15 | 61.81 | **-3.6%** | 64.14 to 64.20 | 61.76 to 61.91 |
+| `llama-bench` pp2 | 92.39 | 92.96 | +0.6% | 91.2 to 92.5 | 91.9 to 93.5 |
+| `llama-bench` pp3 | 133.28 | 133.85 | +0.4% | 132.0 to 134.6 | 132.1 to 135.1 |
+| `llama-bench` pp4 | 164.16 | 166.56 | +1.5% | 163.0 to 164.5 | 162.7 to 166.9 |
+| server plain, code | 62.77 | 61.24 | **-2.4%** | 62.1 to 63.0 | 60.9 to 61.3 |
+| server plain, prose | 62.22 | 60.91 | **-2.1%** | 61.8 to 62.9 | 60.6 to 61.0 |
+| server plain, question | 62.91 | 61.10 | **-2.9%** | 61.8 to 63.1 | 60.4 to 61.4 |
+| server MTP, code | 101.18 | 100.62 | -0.6% | 100.7 to 101.4 | 100.1 to 101.6 |
+| server MTP, prose | 82.84 | 83.23 | +0.5% | 82.7 to 83.2 | 83.0 to 83.9 |
+| server MTP, question | 85.48 | 84.05 | -1.7% | 85.4 to 85.8 | 83.5 to 85.4 |
+
+No cell reaches +2%, and plain decode is slower outside the noise. The default
+stays Thor only.
+
+Exactness: `test-backend-ops test -o MUL_MAT,MUL_MAT_ID` passes 4401 of 4401
+cases off and on, and 152 of 152 cases of the shapes of the model (1 to 8
+columns). Greedy output is identical off and on in the 3 MTP prompts (the same
+accepted drafts, 496 of 800 per round) and differs in the 3 plain prompts (first
+difference after 457, 175 and 190 characters). Each setting repeats itself in
+all rounds.
+
+`test-backend-ops perf` says the opposite of the end-to-end runs. Microseconds
+per call, median of 3 rounds for the table geometry and the patch. "Best" is the
+fastest of a sweep of 1, 2, 4 and 8 warps with 1, 2 and 4 rows per block (no 8
+by 4), one run per geometry (`2/4` is 2 warps, 4 rows):
+
+| Case | Columns | Table | Patch | Best |
+|---|---|---|---|---|
+| `MUL_MAT_ID` Q5_K, 512 rows, row length 2048 | 1 | 10.8 | 7.3 | 6.9 (`2/4`) |
+| `MUL_MAT_ID` Q5_K, 2048 rows, row length 512 | 1 | 14.1 | 7.6 | 7.6 (`1/4`) |
+| `MUL_MAT_ID` Q6_K, 512 rows, row length 2048 | 1 | 10.2 | 8.3 | 7.8 (`2/4`) |
+| `MUL_MAT_ID` Q6_K, 2048 rows, row length 512 | 1 | 17.7 | 8.2 | 8.2 (`1/4`) |
+| `MUL_MAT_ID` Q8_0, 512 rows, row length 2048 | 1 | 10.2 | 8.7 | 7.6 (`4/4`) |
+| `MUL_MAT_ID` Q8_0, 2048 rows, row length 512 | 1 | 11.7 | 8.3 | 8.1 (`1/4`) |
+| `MUL_MAT` Q6_K, 12288 rows, row length 2048 | 1 / 2 / 3 | 34.7 / 35.3 / 33.0 | 19.8 / 22.4 / 30.3 | 17.9 / 22.1 / 30.0 (`2/4`) |
+| `MUL_MAT` Q6_K, 8192 rows, row length 2048 | 1 / 2 / 3 | 16.8 / 18.2 / 20.6 | 12.1 / 14.3 / 20.7 | 12.2 / 14.3 / 20.5 (`1/4`, `1/4`, `2/2`) |
+| `MUL_MAT` Q6_K, 2048 rows, row length 4096 | 1 / 2 / 3 | 9.8 / 9.2 / 15.4 | 8.5 / 9.1 / 15.3 | 7.8 / 8.5 / 15.3 (`4/4`, `4/4`, `2/2`) |
+| `MUL_MAT` Q6_K, 248320 rows, row length 2048 | 1 / 2 / 3 | 2042 / 2041 / 1748 | 2035 / 2053 / 1799 | 1972 / 1979 / 1783 |
+| `MUL_MAT` Q8_0, 8192 rows, row length 256 | 1 / 2 / 3 | 5.6 / 8.3 / 9.4 | 4.0 / 4.8 / 5.7 | 4.2 / 4.8 / 5.7 (`1/4`) |
+| `MUL_MAT` Q8_0, 2048 rows, row length 512 | 1 / 2 / 3 | 3.2 / 4.0 / 4.3 | 2.9 / 3.0 / 3.6 | 2.8 / 3.0 / 3.4 (`2/4`, `1/2`, `1/2`) |
+| `MUL_MAT` Q8_0, 2048 rows, row length 4096 | 1 / 2 / 3 | 9.4 / 9.0 / 13.9 | 8.7 / **11.1** / 13.8 | 8.1 / 9.0 / 13.8 |
+
+Do not use this test to choose a geometry on GB10. The small cases keep their
+weights in the L2 cache. A real decode step reads them from memory, and the one
+case that is too large for the cache (248320 rows) shows no gain. That this is
+why the model gets slower is an inference, not a measurement. Cases where both
+settings run the same kernel differ by up to 10% between runs, so read small
+differences as noise.
+
+Not measured: a discrete NVIDIA card, other models, and the expert part and the
+dense part of the patch one at a time on GB10.
+
 ## Rules for 0040 (HIP Q6_K on MMQ on RDNA3.5)
 
 Scope: the HIP build of `ggml-cuda`, RDNA3.5 GPUs (gfx115x, for example
@@ -2912,6 +3155,272 @@ Thor and other GPUs, HIP, a q4_0 cache with a model that has no sparse layer
 
 Drop it when the pin contains #34075.
 
+## Rules for 0095 (DFlash2 drafter reads the attention pre-mix)
+
+The qwen4exp graph keeps several hyper-connection residual streams. Upstream
+hands a DFlash drafter the plain mean of the streams that enter each tapped
+layer (`hc_stream_mean`). The Qwen4-35B-A3B DFlash2 drafter was trained on
+the gated attention pre-mix, `attn_mix.cur` of `build_hc_mix`, which is built
+a few lines later in the same loop. 0095 stores that tensor in
+`t_layer_inp` for the tap layers. Layer ids, extraction and the drafter are
+unchanged. ggml-org/llama.cpp#33695 (open, qwen4exp only) does the same;
+#33879 (open, about 330 lines) makes the tap selectable per drafter. 0095 is
+the minimal part of both. Drop it when the pin contains either.
+
+### Variables
+
+`LLAMA_LOCALAI_DFLASH_TAP`, read once: unset or `mix` taps the attention
+pre-mix, `mean` the stream mean as upstream. No model option: it is listed
+under `notSwitches` in `patches_test.go`.
+
+### Measurements (NVIDIA Thor, our runs)
+
+Qwen4-35B-A3B I-Balanced, `llama-server` at the pin with the series and the
+switch, DFlash2 drafter (BF16), `-fa on --kv-unified -b 2048 -ub 2048 -c 16384
+-np 1`, greedy (temperature 0, top_k 1, seed 1), one stream, 256 new tokens,
+3 repetitions per cell (the spread between repetitions was 0.1 to 3 tok/s).
+Mean length is predicted tokens per target step. Plain decoding
+(`off`) ran at 52.5 (code), 52.2 (prose), 51.5 (copy of 1.5K tokens) and
+50.4 (copy of 4K tokens) tok/s; MTP with 3 drafts at 84.9, 54.9, 59.1 and 59.0.
+
+| Drafts (`n_max`) | Tap | Code length / tok/s | Prose length / tok/s | Copy 1.5K length / tok/s | Copy 4K length / tok/s |
+|---|---|---|---|---|---|
+| 2 | mean | 2.37 / 61.8 | 1.72 / 46.2 | 1.90 / 50.0 | 1.78 / 48.7 |
+| 2 | mix | 2.59 / 69.4 | 1.95 / 53.5 | 1.95 / 53.0 | 1.60 / 45.5 |
+| 3 | mean | 2.91 / 73.2 | 1.73 / 45.6 | 1.80 / 47.0 | 2.05 / 52.2 |
+| 3 | mix | 3.32 / 84.0 | 2.05 / 53.6 | 2.10 / 54.5 | 2.36 / 57.7 |
+| 4 | mean | 3.08 / 72.4 | 1.79 / 44.5 | 2.16 / 53.0 | 1.95 / 46.0 |
+| 4 | mix | 3.88 / 90.5 | 2.10 / 51.9 | 2.44 / 59.5 | 2.38 / 55.5 |
+| 5 | mean | 3.37 / 73.5 | 1.80 / 41.6 | 2.16 / 48.7 | 1.90 / 42.3 |
+| 5 | mix | 4.13 / 88.6 | 2.10 / 47.5 | 2.50 / 55.9 | 2.53 / 55.1 |
+| 6 | mean | 3.41 / 69.3 | 1.80 / 38.2 | 2.16 / 45.8 | 2.00 / 41.5 |
+| 6 | mix | 4.57 / 91.2 | 2.13 / 45.5 | 2.57 / 53.5 | 2.53 / 51.5 |
+| 7 | mean | 3.46 / 65.4 | 1.82 / 36.1 | 2.21 / 42.9 | 2.00 / 38.1 |
+| 7 | mix | 5.02 / 91.7 | 2.15 / 42.4 | 2.57 / 49.5 | 2.53 / 48.0 |
+| 7, p_min 0.3 | mean | 3.24 / 62.5 | 1.80 / 40.0 | 1.92 / 43.4 | 2.23 / 44.6 |
+| 7, p_min 0.3 | mix | 4.83 / 92.0 | 2.21 / 48.2 | 2.63 / 55.2 | 2.97 / 58.9 |
+| 7, p_min 0.5 | mean | 2.81 / 61.0 | 1.61 / 47.8 | 2.00 / 55.5 | 1.98 / 49.8 |
+| 7, p_min 0.5 | mix | 4.34 / 91.1 | 1.84 / 53.5 | 2.13 / 58.7 | 2.84 / 66.6 |
+
+- The mix tap is better than the mean tap in every cell but one (2 drafts on
+  the 4K copy prompt, where both are close to plain decoding): the mean
+  length is 9% to 54% longer on code, 14% to 22% on prose, 2% to 37% on the
+  1.5K copy and up to 44% on the 4K copy, and tokens per second are 12% to
+  49%, 12% to 20%, 6% to 27% and up to 34% higher.
+- Code at 7 drafts went from a length of 3.46 to 5.02. Prose went from 1.82
+  to only 2.15, so the drafter is not at the acceptance of its model card
+  there. On prose the drafter is still slower than plain decoding at 4 or more drafts; only 2 or 3 drafts, or 7
+  drafts with `p_min` 0.5, are level with it (53.5 against 52.2).
+- Best `n_max` with the mix tap: code 7 (91.7 tok/s, flat from 4 up), prose
+  2 or 3 (53.5), copy 4 (59.5), the 4K copy 3. With the mean tap: code 3 to
+  5 (about 73), prose and copy 2 to 4. `p_min` 0.5 on 7 drafts is the best
+  single setting with the mix tap on prose, copy and the 4K copy, and costs
+  nothing on code (91.1 against 91.7); `p_min` 0.3 is in between. DFlash2 with
+  the mix tap beats MTP with 3 drafts only on code (91.7 against 84.9) and on
+  the 4K copy with `p_min` 0.5 (66.6 against 59.0); on prose MTP is level
+  (54.9 against 53.5).
+- The default draft length and `p_min` are not changed by 0095.
+
+### Exactness
+
+The target verifies every token, but the greedy text of a drafting arm
+differs from plain decoding after 20 to 210 characters in every prompt, and
+the same way for both taps and for MTP. Verify batches have another shape
+than single-token steps, so the numbers differ in the last digits and a tie
+flips (the known batch-shape noise). The three repetitions of each arm gave
+the same text. This is not a proof of equal text; the tap only changes what
+the drafter sees, never what the target accepts.
+
+### Not measured
+
+GB10 and other GPUs, a drafter that declares another feature source,
+concurrent slots, contexts above 4K, other quantizations of the target.
+
+## Rules for 0096 (tile kernel of the lightning indexer for 2 to 7 tokens)
+
+**This patch changes output: greedy results can differ from upstream (keys
+rounded to half precision for batches of 2 to 7 tokens); seen on GB10 with MTP
+at 8K and 100K.** The maintainer accepted this for the decode gain on GB10 (see
+"Measurements (GB10, our runs)" below). `0` restores the upstream output.
+
+Backport of ggml-org/llama.cpp#33993 (open), by Pepijn de Vos, from
+`ead26f2b3c18ddf359f2a14ea6b8ab6dc9d8ef97`. The 4-head lightning indexer
+(`ggml/src/ggml-cuda/lightning-indexer.cu`) scores 8 tokens or more with a
+tile kernel that reads the keys once per 8 tokens. Below 8 it uses the vector
+kernel, which reads the whole key tensor once per token. With 0096, 2 to 4
+tokens run a 4-token tile and 5 to 7 tokens the 8-token tile (HIP starts at 4,
+as the pull request does). The prompt path and single-token decode do not
+change.
+
+### Hooks
+
+`localai-li-small-tile.cuh` holds the switch. In `lightning-indexer.cu` the two
+tile branches of `ggml_cuda_lightning_indexer()` ask it; their conditions are
+the only part that differs from the pull request. `localai-patch-report.cu`
+(0090) has a row for it.
+
+### Variables
+
+`LLAMA_LOCALAI_LI_SMALL_TILE`, set by the model option `localai_li_small_tile`.
+Unset = on for NVIDIA GB10 and Thor only, `0` = the upstream kernels, `1` = on
+for every GPU. GB10 is tested as in 0010, 0012 and 0016 (compute capability
+12.1, which no discrete card has); Thor is compute capability 11.0 with shared
+memory. Discrete cards are not measured by LocalAI (the pull request reports the
+op 1.85 to 3.65 times faster on a desktop NVIDIA card) and stay off.
+
+### Measurements (Thor, our runs)
+
+Qwen4-35B-A3B APEX I-Balanced, the series at the pin with and without the
+pull request, three alternated runs, median (min to max).
+
+`llama-batched-bench -ngl 99 -fa on -b 2048 -ub 512 -kvu -pps -ntg 64`, decode
+in tokens per second over all sequences:
+
+| Context | Sequences | off | on | on/off |
+|---|---|---|---|---|
+| 8K | 1 | 51.41 (50.72 to 52.52) | 51.52 (51.46 to 52.40) | +0.2% |
+| 8K | 2 | 79.00 (78.64 to 79.58) | 79.76 (78.75 to 80.37) | +1.0% |
+| 8K | 4 | 118.14 (118.10 to 118.70) | 118.23 (118.08 to 119.10) | +0.1% |
+| 8K | 6 | 143.63 (143.62 to 143.66) | 145.87 (145.52 to 146.21) | +1.6% |
+| 32K | 1 | 47.54 (47.34 to 47.94) | 47.49 (47.02 to 47.61) | -0.1% |
+| 32K | 2 | 72.95 (72.69 to 73.05) | 73.52 (72.92 to 73.68) | +0.8% |
+| 32K | 4 | 102.86 (102.60 to 102.91) | 105.54 (105.53 to 105.86) | +2.6% |
+| 32K | 6 | 116.13 (115.93 to 116.27) | 121.73 (121.71 to 122.32) | +4.8% |
+| 100K | 1 | 41.77 (41.67 to 41.79) | 41.73 (41.59 to 41.86) | -0.1% |
+| 100K | 4 | 70.66 (70.54 to 70.78) | 78.47 (78.37 to 78.96) | +11.1% |
+
+Prompt processing was within 0.2% in every cell.
+
+`llama-server`, one stream, `--spec-type draft-mtp --spec-draft-n-max 3`,
+greedy, 256 tokens: decode +0.9% at 32K and +1.6% at 100K (58.49 to 59.00 and
+43.98 to 44.66 tokens per second, the ranges overlap), -0.3% at 8K; the same
+drafted and accepted tokens.
+
+The op alone (`test-backend-ops perf`, F32 keys): at 65536 keys, 2, 3, 4 and 6
+tokens ran 1.6, 2.3, 2.4 and 2.5 times faster; at 4096 keys 1.07 to 1.96 times.
+
+The patch as carried, with its switch, in one build (32K context, three
+alternated runs, median): 4 sequences 101.94 tokens per second with `0`, 104.83
+unset (+2.8%) and 105.31 with `1`; 6 sequences 115.94, 122.09 (+5.3%) and
+121.84. `test-backend-ops` passed 328 of 328 with each of the three settings.
+
+### Exactness
+
+- `test-backend-ops test -o LIGHTNING_INDEXER` on Thor, with the test cases of
+  the pull request: 328 of 328 pass against the CPU result, with and without.
+- Greedy `llama-server` with MTP at 8K, 32K and 100K: tokens and token
+  logprobs identical in all 6 runs (3 off, 3 on).
+- Four concurrent greedy requests without drafting did not repeat their own
+  text from run to run with the patch off, so they show nothing either way.
+
+### Measurements (GB10, our runs)
+
+The series with 0096 at the pin, one binary, `LLAMA_LOCALAI_LI_SMALL_TILE=0`
+(off) against `1` (on), the same model and commands as on Thor, three
+alternated runs, median (min to max). `llama-batched-bench` decode in tokens
+per second over all sequences:
+
+| Context | Sequences | off | on | on/off |
+|---|---|---|---|---|
+| 8K | 1 | 61.45 (61.45 to 61.65) | 61.66 (61.28 to 61.93) | +0.3% |
+| 8K | 2 | 102.18 (102.03 to 102.46) | 102.33 (101.84 to 102.60) | +0.1% |
+| 8K | 4 | 158.43 (158.19 to 158.84) | 159.88 (158.39 to 159.94) | +0.9% |
+| 8K | 6 | 204.51 (204.09 to 204.57) | 205.41 (204.83 to 205.74) | +0.4% |
+| 32K | 1 | 59.09 (58.75 to 59.17) | 58.91 (58.77 to 59.14) | -0.3% |
+| 32K | 2 | 97.30 (97.22 to 97.50) | 97.37 (97.36 to 97.43) | +0.1% |
+| 32K | 4 | 149.71 (149.70 to 149.91) | 151.73 (151.28 to 151.73) | +1.3% |
+| 32K | 6 | 174.56 (174.30 to 175.07) | 183.96 (183.47 to 184.19) | +5.4% |
+| 100K | 1 | 53.95 (53.66 to 53.95) | 53.88 (53.79 to 54.05) | -0.1% |
+| 100K | 2 | 81.29 (80.56 to 81.61) | 83.01 (82.93 to 83.11) | +2.1% |
+| 100K | 4 | 101.43 (101.36 to 101.64) | 119.58 (119.49 to 119.65) | +17.9% |
+| 100K | 6 | 102.90 (102.53 to 103.01) | 137.87 (137.53 to 138.02) | +34.0% |
+
+Prompt processing was within 0.5% in every cell. The op alone (F32 keys, 65536
+keys): 2, 3, 4 and 6 tokens ran 1.9, 2.7, 3.7 and 4.8 times faster; one token
+did not change. Unset ran like `0` in these runs, made before GB10 was part of
+the default.
+
+`llama-server` with MTP, one stream, as on Thor: decode 83.04 to 83.07 tokens
+per second at 8K, 86.38 to 86.44 at 32K, 58.50 to 61.65 at 100K. The 100K cell
+is not a clean comparison: the two settings drafted differently (see below)
+and each had one slow run (49.84 off, 55.18 on).
+
+Exactness on GB10:
+
+- `test-backend-ops test -o LIGHTNING_INDEXER`: 328 of 328 with `0` and with `1`.
+- Greedy MTP: each setting repeated its own tokens and logprobs in 3 of 3 runs
+  at all three lengths. Off and on agree at 32K. They do not at 8K and 100K:
+  the first logprob difference is at token 140 and 57 (about 3e-6 and 1e-4),
+  the first different token at 230 and 222, and the drafted token counts
+  differ (210 and 213, 290 and 279). The tile kernel rounds the F32 keys to
+  half precision, as the pull request says, so a near tie can resolve the
+  other way. Thor gave identical output in the same test.
+
+## Rules for 0097 (norm of a hyper-connection mix without the normalised stream)
+
+A qwen4exp layer reads its parallel residual streams twice per mix through a
+norm: `xn = RMS_NORM(x) * w`, then `MUL_MAT(w_down_inject, xn)` and
+`DSV4_HC_PRE(xn, gate)`. Upstream writes `xn`, reads it to quantise it to
+q8_1, and reads it again in `DSV4_HC_PRE`. 0097 skips the `RMS_NORM` and `MUL`
+nodes: one kernel computes the row scale, multiplies and writes the q8_1 blocks
+of the matmul straight from `x`, and the `DSV4_HC_PRE` kernel computes `xn`
+again from `x` and the row scale. An allocation dependency keeps `x` alive
+until then.
+
+It runs only when the graph matches exactly: the norm output has no other
+reader, the matmul would take the unfused MMQ path, `x` is a contiguous F32
+tensor and the batch has 32 tokens or more. Decode does not change.
+
+### Hooks
+
+The kernels and the matcher are in `ggml/src/ggml-cuda/localai-hc-norm.cu`, the
+switch in `localai-hc-norm.cuh`. Small hooks with "LocalAI:" comments are in
+`fusion.cu`, `ggml-cuda.cu`, `mmq.cu`, `mmq.cuh`, `dsv4-hc.cu` and
+`common.cuh`. `localai-patch-report.cu` (0090) has a row for it.
+
+The kernels repeat the arithmetic of `rms_norm_f32`, `quantize_mmq_q8_1` and
+the gated `dsv4_hc_pre`. When a pin bump changes one of these, change the copy
+too, or `HC_NORM_MIX_EXACT` fails. ggml-org/llama.cpp#34207 (open) computes the
+`dsv4_hc_pre` weights inside its kernel; check this patch when the pin
+contains it.
+
+### Variables
+
+`LLAMA_LOCALAI_HC_NORM`, set by the model option `localai_hc_norm`. Unset = on
+for NVIDIA GB10 and Thor only, `0` = the upstream nodes, `1` = on for every
+NVIDIA GPU. Other cards are not measured and stay off.
+
+### Exactness
+
+The cases live in `patches/tests/0097-cuda-hc-norm-fusion-tests.diff`.
+
+- `HC_NORM_MIX` (7 cases, whole graph against the CPU) passes with `0` and `1`
+  on Thor and GB10. The limit is 1e-3: CPU and GPU round the q8_1 input
+  differently, with or without the patch.
+- `HC_NORM_MIX_EXACT` (32, 257 and 2048 tokens) builds a fused and an unfused
+  copy of the mix in one graph on the GPU and fails on any value that differs.
+  It passes on Thor and GB10.
+- `llama-perplexity`, 4 chunks of 2048 tokens: on against off has the same
+  maximum KLD as off against off (0.000059 on Thor, 0.000064 on GB10) and the
+  same top token in 100% of the positions.
+
+### Measurements (our runs)
+
+Qwen4-35B-A3B APEX I-Balanced, `llama-bench -ngl 99 -fa 1 -b 2048 -ub 2048
+-ctk f16 -ctv f16 -n 0`, prompt tokens per second, `0` against `1`. 512 to 16K:
+two alternated rounds of 3 runs, mean of the two. 100K: two alternated rounds
+of 1 run.
+
+| Hardware | Prompt | off | on | on/off |
+|---|---|---|---|---|
+| GB10 | 512 | 2234 | 2297 | +2.8% |
+| GB10 | 4096 | 2523 | 2649 | +5.0% |
+| GB10 | 16384 | 2463 | 2574 | +4.5% |
+| GB10 | 102400 | 2206 | 2287 | +3.7% |
+| Thor | 512 | 1020 | 1023 | +0.3% (noise) |
+| Thor | 4096 | 1219 | 1245 | +2.1% |
+| Thor | 16384 | 1190 | 1212 | +1.8% |
+
 ## Measured and not carried (small upstream pull requests, December 2026)
 
 GB10, Qwen3.8 Flash-Next IQ3_XXS unless said, greedy, three alternating runs,
@@ -2923,6 +3432,41 @@ median. Same binary, the pull request's path on and off.
 | ggml-org/llama.cpp#33976 | qwen4exp: a RAM cache of the hot per-layer embedding rows and an F32 upload | with the shard lazily read (31 GiB budget, cache active): decode 26.7 to 26.9, 29.8 to 29.8, 25.9 to 26.0 tok/s in pass 1, 28.9 to 28.8, 30.1 to 30.4, 26.1 to 26.4 in pass 2; first token within 2%; text identical in 21 of 21 | gain under 2% (about 1% at most); in the default fit the table is in device memory and the path does not run |
 | ggml-org/llama.cpp#34046 | qwen35 and qwen35moe: crop the output rows before `wo` of the last layer | Qwen3.8-27B Q4_K_M, prompt 4096 at ubatch 2048: 1024 to 1027 tok/s (+0.4%); prompt 512: +0.2% | one layer of the model; under the 2% bar. Exactness of the text was not checked |
 | ggml-org/llama.cpp#33856 | ngram-mod stores a check value and returns nothing for a slot of another n-gram | read only, not run | drafts only, the target verifies, so output is unchanged; the author's own table shows about one point fewer useful draft tokens, twice the table memory and slower table calls |
+
+### ggml-org/llama.cpp#34348 (CUDA: MMVF for F32 matrices of few rows)
+
+Open pull request, read at the time of the Qwen4 patch scan. It moves the
+few-rows rule that BF16 already has in front of the type switch of
+`ggml_cuda_should_use_mmvf`, so that F32 routers with 4 or more columns can
+take the mat-vec kernel instead of MMF. It applies on top of the series.
+
+Measured on NVIDIA Thor (compute capability 11.0, 20 SMs), Qwen4-35B-A3B,
+series without and with the pull request. `test-backend-ops -o MUL_MAT`:
+2898 of 2898 on both, with the pull request's F32 cases.
+
+| Setting | Without | With | Change |
+|---|---:|---:|---:|
+| `llama-bench -p 256 -ub 4`, tok/s, 3 alternated rounds | 150.1 | 150.9 | +0.5% |
+| `llama-bench -p 256 -ub 8` | 205.4 | 205.3 | 0.0% |
+| decode, 256 tokens, 9 requests | 56.2 (55.8 to 56.6) | 56.3 (55.5 to 56.6) | +0.1% |
+| decode, `draft-mtp`, 3 draft tokens, 9 requests | 66.0 (65.2 to 66.3) | 66.5 (65.5 to 67.0) | +0.7% |
+
+Greedy text was identical in all requests of each setting, with the same
+accepted draft count (158 of 288).
+
+Why not carried: the rule never fires for this model on this GPU, so the
+differences above are noise. A debug print showed the router (256 rows, K
+2048) at 4 and 8 columns failing the budget `rows x columns x 256 <= SMs x K`:
+at 4 columns it needs at least 128 SMs. GB10 was not run.
+
+Open, if someone asks again:
+
+- Discrete GPUs: the pull request reports +5.6% at `-ub 4` for this model on
+  an RTX 5090 (170 SMs). LocalAI has not measured it.
+- Routers with few rows (gpt-oss, 32 experts) can pass the budget on small
+  GPUs too. Not measured by LocalAI.
+- Where the rule fires, F32 runs in FP32 instead of TF32, so the pull request
+  says its output differs slightly from upstream. It is not bit-identical.
 
 ## Rules for 0002
 
@@ -2981,6 +3525,253 @@ a plain `llama-server` built from the patched tree behaves as upstream with
 | D7 | `should_read`, `observe_prefill` | A file is read only if reading it beats computing the tokens it adds (`LOCALAI_PROMPT_CACHE_READ_MBPS` from LocalAI's probe, the prompt speed measured on this model and kept in `.speed` across restarts). Unknown speeds do not block. |
 | D8 | `flush_prompt_cache(int64_t deadline_us)`, `flushed` | The save on stop is bounded (3 s in `destroy()`), once per loaded model. `Free()` in `grpc-server.cpp` stops the server loop, saves within 3 s (`drain`, then the RAM entries newest first; a write past the deadline is abandoned) and answers Unimplemented so LocalAI still stops the process. |
 
+## Rules for 0093 (n-gram drafting by default, with a self-off rule)
+
+LocalAI's drafting mode `auto` (`spec_auto`) is on for every model, but with no
+draft model and no MTP it had nothing to draft with, so the server decoded one
+token per step. Upstream's n-gram drafters need no model and no memory: they
+copy the tokens that followed the last occurrence of the current words. They
+gain a lot on text that repeats its input (code edits, quotes, summaries that
+quote) and are not on by default, because a rejected draft costs a verify
+batch and on some engines that cost is large.
+
+### What it does
+
+1. **Default drafter.** In `load_model`, before the output limits are sized, a
+   server with `spec_auto`, no multimodal projector, no embedding mode, no
+   draft model and no drafter type gets `ngram-simple` with upstream's
+   defaults (lookup 12, draft up to 48). With a draft model, MTP, any
+   configured type or `spec_mode:off`, nothing changes. `LLAMA_LOCALAI_NGRAM_AUTO=0`
+   adds nothing.
+
+   **An explicit `none` adds nothing either.** `spec_type:none` (or
+   `speculative_type:none`, or the passthrough flag `--spec-type:none`) means
+   no drafting. An unset type has the same value in `common_params`, so
+   `grpc-server.cpp` records that the model asked for it and turns
+   `spec_auto` off (a log line says so). It wins over `spec_mode:auto`,
+   `--spec-auto`, `localai_ngram_auto:true` and `LLAMA_LOCALAI_NGRAM_AUTO`:
+   those only say how a drafter runs, `spec_type` says which one. With a draft
+   model nothing changes. `LLAMA_ARG_SPEC_TYPE` is not read by this backend.
+2. **No hand-over.** The server called `yield_to_queue` around
+   `common_speculative_draft` and `common_speculative_process` on every step,
+   so the queue worker took the step for a lookup that takes microseconds.
+   When every drafter reads only the token history (`spec_ngram_only`) both
+   run in the decode thread, and `process()` is skipped (an n-gram drafter
+   reads no prompt). This is the 1% to 3% that the no-draft cells lost.
+3. **The rule** (`ngram_gate.h`, standard library only, `ngram_gate_test.cpp`):
+   - The wall time of decode-only steps is kept per number of decoding
+     streams and per class of batch size (1, 2, 3-4, 5-8, 9-16, 17-32, 33-64,
+     65-128 tokens). `rho` is the extra cost of a step with drafts, in plain
+     steps. A class nobody timed costs at least the largest smaller class
+     that was timed.
+   - A step with `n` streams and `d` drafting slots that costs `1 + rho` plain
+     steps makes `sum(accepted) - n * rho` more tokens than `n` plain steps.
+     A slot is charged `n * rho / d`. (Charging only `rho / d` was a bug: all
+     streams wait for the verify.)
+   - Per slot: the draft length starts at 8, grows by 4 when a draft was
+     accepted by half and paid, halves when it did not pay, and is cut to the
+     longest length (halving down to 1) whose expected gain, the slot's
+     smoothed acceptance times the length minus the charge, is positive,
+     with the same length assumed in every slot that is on.
+   - A score of `accepted - charge` per verify, decayed by 0.7, turns the slot
+     off below -1. It waits 8 steps (then 16, 32, 64 after each failed probe)
+     and asks with 4 tokens, one slot per step; a probe accepted by half or
+     more with a gain brings it back at once. A new request starts again.
+   - A test of the whole mode, for each number of streams from two (one
+     stream is left to the rules above): 12 steps with drafting allowed and 12
+     without, then a stretch of 128 steps (doubling while the verdict repeats,
+     at most 2048) in the winner. Drafting stays on unless the plain steps
+     made 3% more tokens per second. If the drafting block ran more than 15%
+     above the rate of plain steps timed before, the plain block is skipped.
+     The verdict is logged (`ngram_auto: N streams: A tokens/s with drafting, B
+     without: ...`). It exists because the cost model cannot see everything: on
+     a hybrid model with a streamed MoE the verify batches of 8 streams left
+     the fast expert-cache path (it serves up to 32 tokens) and the model
+     predicted a gain that was a loss of 15% to 28%.
+4. **Mixture-of-experts: drafting for one stream at a time.** After the model
+   loads, a server that got the default drafter from step 1 and finds an expert
+   count above 0 (`<architecture>.expert_count`) in the metadata does one of
+   two things.
+   - Experts in memory: it sets `spec_max_streams` to 1 (0002), so drafting
+     pauses while more than one stream decodes. For the default drafter the
+     patch skips the hysteresis of 0002: the drafter has no state, so it drafts
+     again at the first step with the count back at the limit, also under a
+     limit the model sets. A
+     `spec_max_streams` of the model wins. An explicit 0 arrives as -1, which
+     0002 reads as never pause too: `grpc-server.cpp` writes it, because 0 is
+     also the value of a model that set nothing.
+   - Streamed experts (a MoE cache: `moe_cache_size`, `moe_cache_host_size`,
+     or the fit record of `fit_stream`): the drafter stays with `n_parallel` 1
+     and is dropped with several slots.
+   Why: several streams that verify drafts together cost what the rule cannot
+   see well. The MoE expert cache serves batches of 32 tokens or less, so the
+   verify batch of 4 or 8 streams leaves that path (about 25 plain steps on the
+   streamed Flash-Next model); a hybrid model that undoes a partly accepted
+   draft with a checkpoint restore replays it one step later. Measured with the
+   drafter at several streams: streamed Flash-Next story -3.0% at 4 streams and
+   code -8.2% at 8 streams; resident Flash-Next doc6k -5.7% (the rule before
+   the replay charge) and -4.4% (with it) at 4 streams; resident
+   Qwen4-35B-A3B code -8% at 4 and 8 streams. Dense models draft at any number
+   of streams. The gate charges one token for each draft that is undone by a
+   restore (`rollback_cost`) once the server has seen one, and a slot for which
+   no draft length pays waits and probes as one that fell back.
+5. A request with `n_probs > 0` gets no draft (upstream returns none for it
+   with a draft).
+
+### With paged serving
+
+An n-gram drafter, the default one or a configured one (`spec_ngram_only`: no
+draft context, every type an n-gram one), must not change what paged serving
+does for a slot. The hooks of 0002 test `can_speculate()`, which is true for
+it, so this patch narrows two of them:
+
+- **Prefix attach (H7)** is on. Before this, the default drafter turned prefix
+  sharing between live slots off without a word. The drafter has no state to
+  copy, and it drafts from the slot's tokens, which hold the attached prefix
+  (`common_speculative_begin` gets them too). Attach needs a memory with
+  partial removal, so a rejected draft only removes the slot's own positions
+  after the shared ones.
+- **Preemption pass (H5).** It claims one cell for a decoding slot, plus the
+  draft of a replay, instead of up to 64: a new n-gram draft is optional, so no
+  cached prompt is dropped and no request is preempted for it. `paged_spare`
+  holds the cells nobody claimed, and the fresh drafts of the step are cut to
+  them, so a verify batch does not overflow the pool. Near a full pool,
+  drafting stops.
+
+The other tests of `can_speculate()` in 0002 apply as they are: preemption,
+resume and the RAM stash drop the pending draft and give the drafter the tokens
+again. A draft model and MTP keep the behaviour of 0002. With the switch off,
+`spec_ngram_only` is false and a configured n-gram drafter does too.
+
+
+### Variables
+
+`LLAMA_LOCALAI_NGRAM_AUTO` (`0`, `off`, `false` turn the whole patch off) is the
+switch, set by the model option `localai_ngram_auto`. The values `yield` (the
+direct draft only) and `gate` (the rule only) exist for A/B runs and are not
+options. The server reads it once in `load_model` (`ngram_gate::init_mode`).
+
+### Measurements
+
+Measured: GB10, greedy, n=3, new default against no drafting. Dense Qwen3-8B,
+1 stream: no-draft cells -0.9% to +0.7%, code +306%, edit +170%, quote +444%.
+Streamed Flash-Next, 1 slot: no-draft cells +0.2% to +1.5%, code +65%, edit
++127%, quote +145%; 4 and 8 slots: no drafter, all cells within +2.4% of
+no drafting. Resident MoE, one stream decoding at a time (Gemma 4 26B-A4B,
+GB10, through the server, `parallel: 8`, median of three): code +192%, edit
++241%, quote +260%, other cells within +-1%. At 2, 4 and 8 streams the drafter
+pauses and every cell is within +-2% of no drafting. Second request arriving
+while the first drafts: the first slows to the plain 2-stream rate while both
+decode, then drafting resumes (code, 208 to 401 tokens/s after the second
+request ends); outputs match the solo runs, no errors. A model that ships its
+own MTP head (Qwen3.5-35B-A3B) never takes this path; its numbers are the same
+on the old and new code within run-to-run noise.
+
+GB10, llama.cpp at the pin with the seriesGB10, llama.cpp at the pin with the series, greedy, three rounds with the arms
+rotated, `none` = `LLAMA_LOCALAI_NGRAM_AUTO=0`, `old` = ngram-simple with
+`--spec-auto` and the switch off (what an operator got by setting the type),
+`new` = the default of this patch. Cells: short, story, doc6k (6000-token
+prompt, two passes with new prompts), and three that repeat their input: quote,
+edit, code. Decode tokens per second, median of the rounds, then the median of
+the per-round ratios against `none`.
+
+Flash-Next IQ3_XXS streamed (`fit_stream`, 31437 MiB budget), 1 stream:
+
+| Cell | none | old | new | new vs none |
+|---|---|---|---|---|
+| short | 27.1 | 26.8 | 27.4 | +1.5% |
+| story | 29.4 | 29.0 | 29.8 | +1.5% |
+| doc6k | 25.2 | 24.5 | 25.5 | +1.0% |
+| doc6k, pass 2 | 27.9 | 27.4 | 28.0 | +0.5% |
+| code | 24.4 | 36.5 | 39.6 | +64.8% |
+| edit | 29.1 | 67.5 | 66.0 | +126.8% |
+| quote | 26.1 | 62.7 | 63.8 | +144.6% |
+
+With the replay charge of item 3 (the final gate) the same cells gave doc6k
+-1.1%, doc6k pass 2 +0.2% and code +24.4% (n=3): the charge costs part of the
+code gain on this hybrid model, and the other cells did not change.
+
+`old` lost 3.0% on doc6k (143 drafted tokens, 17% accepted) and 1.2% to 2.4%
+on short prompts that drafted nothing (the hand-over). Flash-Next, 4 and 8
+streams: the default drafter is not added (item 4 of the list above). The same code without that step measured, against `none`, story
+-3.0% at 4 streams and code -8.2% at 8 streams (drafting made 64% to 80% of its
+drafts accepted, but the verify batches left the expert-cache path). With the
+step, `new` against `none` (n=3):
+
+| Cell | 4 streams none | 4 streams new | 8 streams none | 8 streams new |
+|---|---|---|---|---|
+| story | 59.8 | 61.1 (+2.4%) | 87.1 | 85.6 (+1.8%) |
+| doc6k | 53.2 | 53.2 (-0.0%) | 74.6 | 78.7 (+0.5%) |
+| code | 53.9 | 54.1 (+0.3%) | 85.0 | 85.7 (+0.8%) |
+| quote | 64.4 | 65.0 (+1.0%) | 96.7 | 97.6 (+0.1%) |
+
+
+Dense Qwen3-8B Q4_K_M, 1 stream (`old` lost 2.7% to 3.7% in every cell where it
+drafted nothing or little; `new` -0.9% to +0.7%):
+
+| Cell | none | old | new | new vs none |
+|---|---|---|---|---|
+| short | 49.9 | 48.3 | 49.7 | -0.1% |
+| story | 49.8 | 48.5 | 49.8 | +0.4% |
+| doc6k | 42.1 | 40.7 | 42.0 | -0.4% |
+| code | 46.6 | 185.7 | 189.1 | +306% |
+| edit | 41.7 | 112.4 | 113.8 | +170% |
+| quote | 41.8 | 237.2 | 227.5 | +444% |
+
+Dense, 4 streams: no-draft cells -0.4% to -0.7% (`old` -1.7% to -2.3%), code
++155%, edit +140%, quote +264%. 8 streams: no-draft cells -0.9% to +0.2%
+(`old` -1.8% to -3.3%), code +105%, edit +116%, quote +219%.
+
+MTP (Qwen4 APEX Balanced, `--spec-type draft-mtp`), 1 and 8 streams: this
+patch does nothing with MTP (the drafter is not an n-gram one, nothing is
+added), so the two arms run the same code; they differed by -0.9% to +5.9%
+except doc6k at 8 streams (-9.6%, with `none` itself spread over 164 to 176
+t/s), which is the run-to-run spread of MTP at 8 streams.
+
+Jetson Thor, dense Qwen3-8B, 1 and 4 streams (secondary): no-draft cells
+-0.9% to +0.8%; 1 stream code +222%, edit +144%, quote +327%; 4 streams code
++71%, edit +74%, quote +135%.
+
+Exactness: the output is the same in almost every cell. The differences against
+`none` were checked at the first diverging position with the top-5 logprobs of
+the `none` run (`nonelp`, one request per cell, which leaves the backend
+sampler): Flash-Next, 1 stream: doc6k pass 1 token 220 (` Movement` against
+` Logic`, gap 0.026) and code token 184 (` size` against ` item`, gap 0.127;
+`old` and the `none` rerun differ at the same token). Dense, 1 stream: short
+token 197 (gap 0.113) and, for `old`, token 109 (gap 0.009). Batch shape moves a
+logit by about that much: with no drafted token at all, other arms differed
+from `none` at gaps up to 0.39 in an earlier run. At 4 and 8 streams some
+cells differ from `none` where nothing was drafted, in `old` and `new` alike,
+so these come from the batch layout of a server that can draft, not from the
+drafts; their gaps were not measured.
+
+### Rules
+
+- The patch must not change a request that sets a draft model, MTP,
+  `spec_type:none` or `spec_mode:off`.
+- LocalAI itself must not write `spec_type:none` into a model that did not ask
+  for it, or the default drafter is gone without a word. Today only the editor
+  writes it: the 16 and 32 stream profiles, and the drafting choice Off (the
+  Automatic choice writes no type). A configured n-gram type gets no default
+  drafter, but it does run in the decode thread, under the rule and with the paged serving
+  behaviour above.
+- A paged serving hook that tests `can_speculate()` must be checked for an
+  n-gram drafter. Run `test-extra-backend-llama-cpp-paged` with the default on.
+- Every hook is marked `// LocalAI: ngram_auto`. New logic goes in
+  `ngram_gate.h` (copied into `tools/server/` by `prepare.sh`), which has no
+  llama.cpp types and is unit tested.
+- Keep the whole-mode test: the cost model alone lost 16% to 28% on a streamed
+  MoE at 4 and 8 streams.
+- A verdict test needs decode-only steps; steps with prompt tokens are not
+  counted.
+
+### Not measured
+
+A discrete GPU, Strix, Apple. A resident MoE model with the drafter: item 4
+turns it off, so it was measured only without item 4. Concurrency above 8 streams.
+Temperature above 0 (the target samples every token; the draft only decides
+which positions are verified together).
+
 ## Hook reference
 
 Line numbers drift with every bump. Find each hook by the grep anchor.
@@ -2993,12 +3784,20 @@ Line numbers drift with every bump. Find each hook by the grep anchor.
 | H4 | `n_fill_max` before `next, batch any pending prompts` | Decode-first prefill budget: the prompt-fill loops stop at `n_fill_max` instead of `n_batch`. Equal to `n_batch` when the budget is off. A negative `prefill_budget` asks for the adaptive budget (`serving_policy::step_prefill_budget`). It counts only the generating slots that started to decode (`paged_t_decode`) before the oldest held-back prompt arrived (`paged_t_prompt`, set at launch and again at a preemption for recompute; `serving_policy::protected_streams`). A burst of long prompts is then read in whole batches, while streams that were decoding before the burst keep their short gap. | Each slot stops at `n_fill_lim`: `n_fill_max` when `serving_policy::budget_applies(task n_tokens, prefill_long)`, else `n_batch`, so prompts up to `prefill_long` tokens are read whole.
 | H5 | `paged_preempt_pass`, called after `batch.clear()` in `pre_decode()` | When decode plus the rest of the admitted prompts need more cells than the pool has, drop the cached cells of idle or waiting slots. With `paged_preempt`, then preempt a running slot until the step fits or one slot is left: the one holding the fewest cells, the youngest on a tie; a request preempted `paged_max_preemptions` times (2) is skipped while another can go. A preempted request is admitted again only with room for its tokens plus `resume_need`'s spare (twice the reserve, at least 256 cells). Without `paged_preempt` an overflow reaches the upstream decode failure, which fails every in-flight stream with HTTP 500: keep it on. |
 | H6 | `paged_resume`, `paged_resume_fill`, `paged_ckpt_at` | A preempted slot keeps its text tokens in `paged_resume`, loses its cells, waits for admission, decodes the tokens again without outputs, then generates on. Its sampler and grammar keep their state. Recurrent and hybrid memory (`seq_rm` FULL or RS) resume the same way: the full removal frees the recurrent cell and the recompute from position 0 rebuilds it. For those, and for SWA, the recompute stops once 4 tokens before the end of the original prompt to make the context checkpoint the upstream prompt path would have made, so the next turn can reuse the prefix. |
-| H7 | `paged_attach`, called before `pos_next = slot.prompt.tokens.pos_next(n_past)` in the `SLOT_STATE_STARTED` branch | Prefix sharing: when another slot (busy or idle) holds a longer prefix of the new prompt, at least `paged_min_attach` (256) tokens, the slot drops its own cells and `seq_cp`s that prefix. Off for SWA, recurrent and hybrid memory, multimodal, draft models, aLoRA, shared-prefix children and `n_cache_reuse`. |
+| H7 | `paged_attach`, called before `pos_next = slot.prompt.tokens.pos_next(n_past)` in the `SLOT_STATE_STARTED` branch | Prefix sharing: when another slot (busy or idle) holds a longer prefix of the new prompt, at least `paged_min_attach` (256) tokens, the slot drops its own cells and `seq_cp`s that prefix. Off for SWA, recurrent and hybrid memory, multimodal, draft models, MTP, aLoRA, shared-prefix children and `n_cache_reuse`. On for a slot whose drafters are all n-gram ones when 0093 is on (see its rules). |
 | H8 | `spec_paused_now` in `pre_decode()` | Drafting pauses when more than `spec_max_streams` slots decode and resumes with hysteresis (`serving_policy::spec_paused`). n-gram drafting (no draft model) is resumable: the tables are rebuilt after a resume. |
 | H9 | `pop_deferred_task` in `server-queue.cpp` (0003, 0004) | The freed slot goes to the deferred task with the highest priority (#32219); with `paged_order`, by `serving_policy::goes_before` (class with aging, overtake cap, fewest uncached tokens, arrival). `n_uncached_hint` is set before a task is deferred. |
 | H10 | `paged_fill_order`, `fill_slot` | With `paged_order`, the prompt fill visits waiting and prefilling slots by the same key, parents before children; `paged_admit` uses the key instead of the task id. `prefill_cap` limits one request's prompt tokens per step while others read prompts. |
 | H11 | `paged_trim_idle`; `cache_idle_slots()` after a launch | When the pool is short, the least recently used idle slot is saved to the RAM prompt cache once and trimmed from the tail, only as much as needed (at least `paged_min_trim`). With `paged_lazy_save`, the save-and-clear of idle slots after each launch is skipped. |
 | H12 | `serving_policy::near_end_checkpoint` after `const auto n_tokens_start` in the prompt-fill loop | Upstream makes a context checkpoint at the start of every prompt step that ends within `n_ubatch` tokens of the prompt end (`near_prompt_end`). With whole-batch steps that is two checkpoints, at `min(n_batch, 4 + n_ubatch)` and 4 tokens before the end. When the prefill budget or `prefill_cap` splits the prompt into small steps it made one per step (12 for a 4096-token prompt in 175-token steps, each a copy of the recurrent state with the GPU idle). With paged serving or a budget on, `near_prompt_end` is kept only for the first step in that window that has no checkpoint of this request yet, and for the step 4 tokens before the end. The checkpoints of user-message starts, of the score boundary and the `checkpoint_min_step` spacing are unchanged. |
+| NA1 | `ngram_gate::init_mode`, then `params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE }` after `params_base = params;` in `load_model()` | The default drafter, before `server_output_limits`. |
+| NA2 | `spec_ngram_only = ` after `common_speculative_init` | Every drafter reads the token history only. |
+| NA3 | `spec_gate.begin_plan` before `// determine which slots are generating and drafting`; `spec_gate.cap(` after `spec_k[slot.id]` | The slots the rule plans for, and the draft length of each slot. |
+| NA4 | `run_draft` around `common_speculative_draft` in `pre_decode()` | No hand-over for an n-gram drafter. |
+| NA5 | `spec_gate.begin_step` after `spec_n_decode = batch.size()` | The streams, draft tokens and drafting slots of the step. |
+| NA6 | `gate_tokens_before`, `spec_gate.observe_step`, `observe_iteration`, `take_verdicts` after the decode loop | Times the step and counts the tokens it made. |
+| NA7 | `spec_gate_pending` in the accept loop, drained after the step | The verified drafts, applied once the step is timed. |
+| NA8 | `spec_ngram_only && ngram_gate::current_mode().direct` before the `common_speculative_process` call | The drafter reads no prompt. |
 
 Draft models and MTP resume too: the recompute batches go through
 `common_speculative_process()` like any target batch, so the draft KV is

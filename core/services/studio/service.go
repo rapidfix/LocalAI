@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mudler/LocalAI/core/http/auth"
@@ -110,6 +111,10 @@ type Deps struct {
 	// AddonRunLimit bounds an agent run that an add-on started, read at each
 	// run so a runtime change applies. Nil or zero: DefaultRunLimit.
 	AddonRunLimit func() time.Duration
+	// AgentRunsAtOnce is the most runs of saved agents that may go at once on
+	// the server, from every origin (the setting chats_agent_runs_at_once),
+	// read at each start. Nil: no server limit (tests, the standalone store).
+	AgentRunsAtOnce func() int
 	// Connectors holds the MCP servers the users defined. Nil: none.
 	Connectors ConnectorTools
 	// MCPConnectors is the same service with its management calls, for the
@@ -447,10 +452,16 @@ type SendResult struct {
 	// running, and the message is pending under PendingID.
 	Started   bool
 	PendingID string
+	// Waiting is true when the message waits for a free place of the chat's
+	// agent (see agentruns.go): it is pending under PendingID and the chat is
+	// in the line of the agent.
+	Waiting bool
 }
 
 // Service runs conversations.
 type Service struct {
+	// waitersBusy is set while a pass over the lines of the agents runs here.
+	waitersBusy atomic.Bool
 	// scopeChecks, when set, is called each time chatProjectScopeOpen runs. Specs
 	// use it to count the checks; it is nil in production.
 	scopeChecks func()
@@ -524,6 +535,7 @@ type Service struct {
 	triggers   *Triggers      // set once by SetTriggers
 	workflows  *Workflows     // set once by SetWorkflows
 	loops      *Loops         // set once by SetLoops
+	handovers  *Handovers     // set once by SetHandovers
 	jobs       *Jobs          // set once by SetJobs
 	connectors *Connectors    // set once by SetConnectors
 	capGate    CapabilityGate // set once by SetCapabilityGate; nil denies
@@ -589,12 +601,48 @@ type run struct {
 	// the chat again: a turn that ended has closed it, and a chat left open by
 	// a late Stop would hold stale state while another frontend runs the next turn.
 	chat *session.Chat
+	// from is who wrote the messages the turn carries. Guarded by Service.mu.
+	from carried
 	// end stops what the turn started besides the loop itself: the heartbeat and
 	// the listener for control messages.
 	end func()
 }
 
 const defaultHeartbeat = 15 * time.Second
+
+// carried is who wrote the messages of a turn. The turn grant of a chat can be
+// replaced or outlive its turn, so what must know whose words a turn holds
+// reads this instead.
+type carried struct {
+	senders []string
+	// unknown is set by a message with no sender: one of the web UI, of the
+	// server itself or of a turn that runs again.
+	unknown bool
+}
+
+func (c *carried) add(from *session.Sender) {
+	switch {
+	case from == nil || from.ID == "":
+		c.unknown = true
+	case !slices.Contains(c.senders, from.ID):
+		c.senders = append(c.senders, from.ID)
+	}
+}
+
+func (c *carried) merge(o carried) {
+	c.unknown = c.unknown || o.unknown
+	for _, id := range o.senders {
+		c.add(&session.Sender{ID: id})
+	}
+}
+
+func carriedBy(waiting []store.Pending) carried {
+	var c carried
+	for _, m := range waiting {
+		c.add(m.Sender)
+	}
+	return c
+}
 
 type keyLock struct {
 	mu sync.Mutex
@@ -1375,18 +1423,28 @@ func (s *Service) send(ctx context.Context, user, conv string, msg session.Messa
 	unlock := s.lock(key(p, conv))
 	defer unlock()
 	runID := newID()
-	switch err := s.d.Store.ClaimTurn(ctx, p, conv, runID); {
+	switch err := s.claimTurn(ctx, p, conv, runID); {
 	case err == nil:
 		s.nameAfter(ctx, p, conv, msg.Text)
 		if err := s.startClaimed(ctx, p, conv, runID, msg); err != nil {
 			return SendResult{}, err
 		}
 		return SendResult{Started: true}, nil
-	case errors.Is(err, store.ErrTurnRunning):
+	case errors.Is(err, store.ErrTurnRunning), errors.Is(err, store.ErrAgentBusy):
+		lined := errors.Is(err, store.ErrAgentBusy)
+		if lined && noWait(ctx) {
+			return SendResult{}, s.busyError(ctx, p, conv)
+		}
 		if msg.Directive != "" {
 			// A waiting message is plain text: the directive would reach the
 			// transcript as words the person did not write.
 			return SendResult{}, ErrCommandBusy
+		}
+		if lined {
+			// The agent has no free place: the message waits in the line.
+			if err := s.joinLine(ctx, p, conv); err != nil {
+				return SendResult{}, err
+			}
 		}
 		atts := msg.Attachments
 		if len(msg.Files) > 0 {
@@ -1404,23 +1462,47 @@ func (s *Service) send(ctx context.Context, user, conv string, msg session.Messa
 			pend store.Pending
 			err  error
 		)
+		// The grant of the sender is kept before the message can be taken, so a
+		// turn that takes it at once holds the grant of this sender.
+		grant, hasGrant := turnGrantFrom(ctx)
+		hasGrant = hasGrant && msg.Sender != nil
+		doneExpect := func() {}
+		if hasGrant {
+			doneExpect = s.access.expect(conv, msg.Sender.ID, grant)
+		}
+		// The release is deferred so that no path, a panic included, leaves
+		// the expectation behind. It is safe to call twice.
+		defer doneExpect()
 		if msg.Sender != nil {
 			pend, err = s.d.Store.AddPendingFrom(ctx, p, conv, waiting, msg.Sender)
 		} else {
 			pend, err = s.d.Store.AddPending(ctx, p, conv, waiting)
 		}
 		if err != nil {
+			doneExpect()
 			return SendResult{}, err
 		}
+		if hasGrant {
+			// The grant of the sender waits with the message. A turn may have
+			// taken the message already; it used the expected grant, so keep
+			// nothing then.
+			s.access.hold(conv, pend.ID, grant)
+			if left, perr := s.d.Store.Pending(ctx, p, conv); perr == nil && !slices.ContainsFunc(left, func(x store.Pending) bool { return x.ID == pend.ID }) {
+				s.access.drop(conv, []string{pend.ID})
+			}
+		}
+		doneExpect()
 		// The turn may have ended on another frontend between the claim and the
 		// queue. Nothing would start for this message then, so look again; the
 		// claim decides who starts it.
-		if info, terr := s.d.Store.Turn(ctx, p, conv); terr == nil && !info.Running && info.Last.Finished() {
-			if _, err := s.startFromPending(ctx, p, conv); err != nil {
+		if info, terr := s.d.Store.Turn(ctx, p, conv); terr == nil && !info.Running && (info.Last.Finished() || lined) {
+			started, err := s.startFromPending(ctx, p, conv)
+			if err != nil {
 				s.log.Warn("studio: could not start a turn for a message that arrived late", "chat", conv, "error", err)
 			}
+			lined = lined && !started
 		}
-		return SendResult{PendingID: pend.ID}, nil
+		return SendResult{PendingID: pend.ID, Waiting: lined}, nil
 	default:
 		return SendResult{}, err
 	}
@@ -1439,10 +1521,31 @@ func (s *Service) startClaimed(ctx context.Context, p, conv, runID string, msg s
 	for i, t := range taken {
 		ids[i] = t.ID
 	}
-	if err := s.startTurn(ctx, p, conv, runID, joinPending(taken, msg)); err != nil {
+	// The turn holds what the senders of all its messages may do.
+	// Only a message with a sender may bring a grant: a message that a tool
+	// sends to another chat must not set the grant of that chat.
+	var own *turnGrant
+	if g, ok := turnGrantFrom(ctx); ok && msg.Sender != nil {
+		own = &g
+	}
+	grant, carried := s.access.carried(conv, strings.TrimSpace(msg.Text) != "" || msg.Sender != nil || own != nil, own, msg.Sender, taken)
+	if carried {
+		s.access.set(conv, grant)
+	}
+	from := carriedBy(taken)
+	from.add(msg.Sender)
+	if w, ok := turnWhoFrom(ctx); ok && msg.Directive != "" {
+		// The directive quotes the thread, so its authors wrote this turn too.
+		from.merge(w.ThreadFrom)
+	}
+	if err := s.startTurn(ctx, p, conv, runID, joinPending(taken, msg), from); err != nil {
+		if carried {
+			s.access.clear(conv)
+		}
 		_ = s.d.Store.RestorePending(ctx, p, conv, ids)
 		return err
 	}
+	s.access.drop(conv, ids)
 	if len(ids) > 0 {
 		s.confirm(p, conv, ids)
 		s.bus.Publish(key(p, conv), session.Event{Kind: session.KindPendingDelivered, IDs: ids})
@@ -1458,8 +1561,8 @@ func (s *Service) startIdle(ctx context.Context, p, conv string, msg session.Mes
 	unlock := s.lock(key(p, conv))
 	defer unlock()
 	runID := newID()
-	switch err := s.d.Store.ClaimTurn(ctx, p, conv, runID); {
-	case errors.Is(err, store.ErrTurnRunning):
+	switch err := s.claimTurn(ctx, p, conv, runID); {
+	case errors.Is(err, store.ErrTurnRunning), errors.Is(err, store.ErrAgentBusy):
 		return false, nil
 	case err != nil:
 		return false, err
@@ -1524,8 +1627,21 @@ func (s *Service) SendNow(ctx context.Context, user, conv string) error {
 }
 
 // Stop ends the running turn. Waiting messages stay. The turn may run on another
-// frontend, which then hears the request over the bus.
+// frontend, which then hears the request over the bus. It is what the person
+// does, so the background jobs of a web chat stop with it; a turn that fails
+// leaves them.
 func (s *Service) Stop(ctx context.Context, user, conv string) error {
+	if err := s.stop(ctx, user, conv); err != nil {
+		return err
+	}
+	if s.handovers != nil {
+		s.handovers.stopWeb(ctx, principal(user), conv)
+	}
+	return nil
+}
+
+// stop is Stop without the end of the jobs of the chat.
+func (s *Service) stop(ctx context.Context, user, conv string) error {
 	p := principal(user)
 	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
@@ -1583,6 +1699,14 @@ func (s *Service) stopLocal(ctx context.Context, p, conv string) error {
 // startFromPending starts a turn whose message is the waiting messages joined
 // in order. It reports whether it started one. The caller holds the lock.
 func (s *Service) startFromPending(ctx context.Context, p, conv string) (bool, error) {
+	started, _, err := s.startFromPendingBusy(ctx, p, conv)
+	return started, err
+}
+
+// startFromPendingBusy is startFromPending that also says when no place of the
+// chat's agent was free: the chat then waits in the line of the agent, with its
+// messages, and starts when a run ends.
+func (s *Service) startFromPendingBusy(ctx context.Context, p, conv string) (started, busy bool, err error) {
 	runID := newID()
 	// A claim that finds nothing to run gives the chat back as it was: a
 	// paused turn must still read as paused.
@@ -1595,14 +1719,24 @@ func (s *Service) startFromPending(ctx context.Context, p, conv string) (bool, e
 		// restart the count of resumes and move the time of the next one, so
 		// with no message waiting the chat is left as it is.
 		if waiting, perr := s.d.Store.Pending(ctx, p, conv); perr == nil && len(waiting) == 0 {
-			return false, nil
+			return false, false, nil
 		}
 	}
-	if err := s.d.Store.ClaimTurn(ctx, p, conv, runID); err != nil {
-		if errors.Is(err, store.ErrTurnRunning) {
-			return false, nil // a turn is running; it takes them at its next request
+	if err := s.claimTurn(ctx, p, conv, runID); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTurnRunning):
+			return false, false, nil // a turn is running; it takes them at its next request
+		case errors.Is(err, store.ErrAgentBusy):
+			// No free place for the agent: the chat waits in its line, with
+			// the messages it has, and a run that ends starts it.
+			if left, perr := s.d.Store.Pending(ctx, p, conv); perr == nil && len(left) > 0 {
+				if jerr := s.joinLine(ctx, p, conv); jerr != nil {
+					s.log.Info("studio: a chat could not join the line of its agent", "chat", conv, "reason", jerr.Error())
+				}
+			}
+			return false, true, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	taken, err := s.d.Store.TakePending(ctx, p, conv)
 	if err != nil || len(taken) == 0 {
@@ -1612,26 +1746,35 @@ func (s *Service) startFromPending(ctx context.Context, p, conv string) (bool, e
 			// was held: it saw a running turn and did not start one. Look again
 			// now that the claim is free.
 			if left, perr := s.d.Store.Pending(ctx, p, conv); perr == nil && len(left) > 0 {
-				return s.startFromPending(ctx, p, conv)
+				return s.startFromPendingBusy(ctx, p, conv)
 			}
 		}
-		return false, err
+		return false, false, err
 	}
 	ids := make([]string, len(taken))
 	for i, t := range taken {
 		ids[i] = t.ID
 	}
-	if err := s.startTurn(ctx, p, conv, runID, joinPending(taken, session.Message{})); err != nil {
-		_ = s.d.Store.RestorePending(ctx, p, conv, ids)
-		return false, err
+	grant, carried := s.access.carried(conv, false, nil, nil, taken)
+	if carried {
+		s.access.set(conv, grant)
 	}
+	if err := s.startTurn(ctx, p, conv, runID, joinPending(taken, session.Message{}), carriedBy(taken)); err != nil {
+		if carried {
+			s.access.clear(conv)
+		}
+		_ = s.d.Store.RestorePending(ctx, p, conv, ids)
+		return false, false, err
+	}
+	s.access.drop(conv, ids)
 	s.confirm(p, conv, ids)
 	s.bus.Publish(key(p, conv), session.Event{Kind: session.KindPendingDelivered, IDs: ids})
-	return true, nil
+	return true, false, nil
 }
 
-// startTurn runs msg as a turn the claim runID already covers.
-func (s *Service) startTurn(ctx context.Context, p, conv, runID string, msg session.Message) error {
+// startTurn runs msg as a turn the claim runID already covers. from says who
+// wrote it; a turn that no message of a person starts is unknown.
+func (s *Service) startTurn(ctx context.Context, p, conv, runID string, msg session.Message, from carried) error {
 	// A chat with an agent shared with its owner runs as admitted work of
 	// the agent's sharing record: a lowering or a revocation stops it.
 	release, recheck, err := s.admitAgentTurn(ctx, p, conv)
@@ -1662,7 +1805,7 @@ func (s *Service) startTurn(ctx context.Context, p, conv, runID string, msg sess
 	// frontend may have died: nobody waits on them any more.
 	s.expireConsents(ctx, p, conv, "")
 	s.mu.Lock()
-	s.runs[k] = &run{id: runID, started: time.Now(), end: end, chat: chat}
+	s.runs[k] = &run{id: runID, started: time.Now(), end: end, chat: chat, from: from}
 	s.rings[k] = newEventRing(runID, ringMaxEvents, ringMaxBytes)
 	s.mu.Unlock()
 	recheck()
@@ -1871,7 +2014,10 @@ func (s *Service) finishTurn(chat *session.Chat, p, conv string, ring *eventRing
 	case r.paused:
 		status = store.TurnPaused
 	}
-	if err := s.releaseTurn(ctx, p, conv, r.id, status); err != nil {
+	err := s.releaseTurn(ctx, p, conv, r.id, status)
+	// A free place: the runs that wait for an agent may start.
+	s.kickWaiters()
+	if err != nil {
 		s.log.Warn("studio: could not release the turn", "chat", conv, "error", err)
 		// The turn is over all the same, and a parent may wait for it. If the
 		// claim was reaped, whoever holds the chat now decides what runs next;
@@ -1977,6 +2123,15 @@ func (s *Service) inputs(a workspace.Actor) func() ([]string, func(error)) {
 		if err != nil || len(taken) == 0 {
 			return nil, nil
 		}
+		// Before the model gets them, so that no call it makes for them is
+		// checked without their senders.
+		s.mu.Lock()
+		if r := s.runs[key(a.Principal, a.ChatID)]; r != nil {
+			for _, t := range taken {
+				r.from.add(t.Sender)
+			}
+		}
+		s.mu.Unlock()
 		texts := make([]string, len(taken))
 		ids := make([]string, len(taken))
 		for i, t := range taken {
@@ -1987,6 +2142,13 @@ func (s *Service) inputs(a workspace.Actor) func() ([]string, func(error)) {
 		turn := 0
 		if rec, gerr := s.getChatEffective(ctx, a.Principal, a.ChatID); gerr == nil {
 			turn = rec.Turns + 1
+		}
+		// The turn goes on with what the senders of the new messages may also do.
+		if g, carried := s.access.carried(a.ChatID, false, nil, nil, taken); carried {
+			if cur, held := s.access.get(a.ChatID); held {
+				g = cur.merge(g)
+			}
+			s.access.set(a.ChatID, g)
 		}
 		return texts, func(err error) {
 			if err != nil {
@@ -2003,6 +2165,7 @@ func (s *Service) inputs(a workspace.Actor) func() ([]string, func(error)) {
 					s.log.Warn("studio: could not record a delivered message", "chat", a.ChatID, "error", aerr)
 				}
 			}
+			s.access.drop(a.ChatID, ids)
 			s.confirm(a.Principal, a.ChatID, ids)
 			s.bus.Publish(key(a.Principal, a.ChatID), session.Event{Kind: session.KindPendingDelivered, IDs: ids})
 		}
@@ -2137,10 +2300,14 @@ func (s *Service) Delete(ctx context.Context, user, conv string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Stop(ctx, p, conv); err != nil {
+	// Not Stop: the jobs end below, as ended by the delete.
+	if err := s.stop(ctx, p, conv); err != nil {
 		return err
 	}
 	s.stopChildren(p, conv)
+	if s.handovers != nil {
+		s.handovers.stopParent(ctx, p, conv)
+	}
 	// The jobs end at once, on the nodes the stubs name; the sweep of each
 	// node is the backstop for one that cannot be reached.
 	s.endChatJobs(ctx, rec)
@@ -2152,6 +2319,7 @@ func (s *Service) Delete(ctx context.Context, user, conv string) error {
 	if s.loops != nil {
 		s.loops.forgetChat(ctx, p, conv)
 	}
+	s.access.forget(conv)
 	return nil
 }
 

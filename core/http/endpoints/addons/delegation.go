@@ -70,6 +70,10 @@ type DelegationResponse struct {
 	// Agents are the caller's own saved agents, when the add-on asks for
 	// agent.run.
 	Agents []DelegationAgentOption `json:"agents"`
+	// ServerRunsAtOnce is the most agent runs the server allows at once, for
+	// the line "The server allows N" beside an agent that has no limit of its
+	// own. Omitted when the host does not tell it.
+	ServerRunsAtOnce int `json:"serverRunsAtOnce,omitempty" example:"32"`
 	// ToolChoices are the tools of the agent, from which the caller picks
 	// the allowed ones: of the agent named by the "agent" query parameter,
 	// else of the delegated agent.
@@ -112,6 +116,12 @@ type DelegationResponse struct {
 	// (capabilities.delegation). Empty when it declares none.
 	Purposes []DelegationKeyView `json:"purposes"`
 	Roles    []DelegationKeyView `json:"roles"`
+	// InboxRemindersOnly says that the inbox shown here was chosen for
+	// reminders only and that the add-on now asks for an operation that would
+	// use it. It does not use it until the person saves again.
+	InboxRemindersOnly bool `json:"inboxRemindersOnly,omitempty"`
+	// ConnectionsRemindersOnly says the same of the connections shown here.
+	ConnectionsRemindersOnly bool `json:"connectionsRemindersOnly,omitempty"`
 }
 
 // DelegatedAgentState is one delegated agent as its owner reads it.
@@ -189,6 +199,10 @@ type AgentToolChoices struct {
 type DelegationAgentOption struct {
 	ID   string `json:"id" example:"a1b2c3"`
 	Name string `json:"name" example:"Researcher"`
+	// RunsAtOnce is the limit of runs of the agent at once that its owner set
+	// on the agent, omitted when it has none. The add-on setup shows it and
+	// links to the agent, where it is changed.
+	RunsAtOnce int `json:"runsAtOnce,omitempty" example:"2"`
 }
 
 // DelegationRequest sets what the caller delegates. Each may be empty. The
@@ -247,6 +261,10 @@ type DelegationAgentChoice struct {
 	// A role is on one agent at most; agent.run may name the role in place
 	// of the agent.
 	Roles []string `json:"roles,omitempty"`
+	// KeepChanged says that the person saved without looking at this agent:
+	// the stored tools that changed stay stored, and so off, and the stored
+	// act grants stay, so the read keeps asking for it (reconfirm).
+	KeepChanged bool `json:"keepChanged,omitempty"`
 }
 
 // DelegationAsks is what the verified manifest of an add-on asks of a person.
@@ -260,6 +278,10 @@ type DelegationAsks struct {
 	// Delegation is what the manifest declares in capabilities.delegation:
 	// the suggested agent setup, the agent roles and the notify purposes.
 	Delegation *contract.DelegationCapability
+	// Reminders says that the host reminds people of what the add-on reports.
+	// A person then chooses the inbox, connections and purposes for it; it
+	// grants the add-on no operation.
+	Reminders bool `json:"reminders,omitempty"`
 }
 
 // DelegationDeps is what the delegation routes need.
@@ -278,6 +300,9 @@ type DelegationDeps struct {
 	// Agents lists the owner's own saved agents; nil when agents are off
 	// for the owner.
 	Agents func(ctx context.Context, owner string) ([]DelegationAgentOption, error)
+	// ServerRunsAtOnce is the server-wide limit of agent runs at once. Nil
+	// when the host does not tell it.
+	ServerRunsAtOnce func() int
 	// AgentTools lists the tools that a run of the owner's agent can be
 	// given. ErrNoAgent means the agent is not the owner's.
 	AgentTools func(ctx context.Context, owner, agent string) (AgentToolChoices, error)
@@ -305,7 +330,7 @@ func GatewayDelegationAsks(gw *gateway.Gateway) func(ctx context.Context, a cont
 		}
 		for _, app := range list.Apps {
 			if app.ID == addonID {
-				return DelegationAsks{Ops: app.Delegable, SeveralAgents: app.SeveralAgents, Delegation: app.Delegation}, true, nil
+				return DelegationAsks{Ops: app.Delegable, SeveralAgents: app.SeveralAgents, Delegation: app.Delegation, Reminders: app.Reminders}, true, nil
 			}
 		}
 		return none, false, nil
@@ -336,7 +361,7 @@ func delegationCall(c echo.Context, deps DelegationDeps, db *gorm.DB, s settings
 		_ = failure(c, 503, "Add-ons unavailable")
 		return "", "", "", a, asks, false
 	}
-	if !found || len(asked.Ops) == 0 {
+	if !found || (len(asked.Ops) == 0 && !asked.Reminders) {
 		// An add-on that asks for nothing has nothing to delegate.
 		_ = failure(c, 404, "No such add-on")
 		return "", "", "", a, asks, false
@@ -398,16 +423,24 @@ func delegationView(c echo.Context, deps DelegationDeps, owner, id string, asked
 	if err != nil {
 		return failure(c, 503, "Delegations unavailable")
 	}
+	// A choice made for reminders only is shown with the rest, so the person
+	// must be told when saving it would let an operation of the add-on use it.
+	remindInbox, remindConnections := d.RemindOnly()
+	notifies := slices.Contains(asks, contract.ConnectorNotifyOp)
+	inboxWidens := remindInbox && (notifies || slices.Contains(asks, contract.InboxPostOp))
+	connectionsWiden := remindConnections && (notifies || slices.Contains(asks, contract.ConnectorActionsOp))
+	// The person reads all that they chose, reminders included.
+	d = d.ForReminders()
 	opts := []DelegationBindingOption{}
 	if deps.Bindings != nil {
 		if opts, err = deps.Bindings(ctx, owner); err != nil {
 			return failure(c, 503, "Connections unavailable")
 		}
 	}
-	out := DelegationResponse{Asks: asks, Delegation: d.ID, Binding: d.Binding, Model: d.Model, Bindings: opts,
+	out := DelegationResponse{Asks: append([]string{}, asks...), Delegation: d.ID, Binding: d.Binding, Model: d.Model, Bindings: opts,
 		Agent: d.Agent, AgentTools: []string{}, ToolsChanged: []string{}, Agents: []DelegationAgentOption{}, ToolChoices: []DelegationToolOption{}, ToolActs: []string{},
 		DelegatedAgents: []DelegatedAgentState{}, ToolNamesShown: d.ToolNamesShown(), SeveralAgents: asked.SeveralAgents,
-		ToolCalls: d.ToolCallsAllowed(), Conversations: d.ConversationsAllowed(), Inbox: d.InboxAllowed(),
+		ToolCalls: d.ToolCallsAllowed(), Conversations: d.ConversationsAllowed(), Inbox: d.InboxAllowed(), InboxRemindersOnly: inboxWidens, ConnectionsRemindersOnly: connectionsWiden,
 		Connections: connectionViews(d, asked.Delegation.PurposeIDs()), Purposes: purposeViews(asked.Delegation), Roles: roleViews(asked.Delegation)}
 	roles := asked.Delegation.RoleIDs()
 	if !asksForAgents(asks) || deps.Agents == nil || deps.AgentTools == nil {
@@ -426,6 +459,9 @@ func delegationView(c echo.Context, deps DelegationDeps, owner, id string, asked
 	}
 	if out.Agents == nil {
 		out.Agents = []DelegationAgentOption{}
+	}
+	if deps.ServerRunsAtOnce != nil {
+		out.ServerRunsAtOnce = deps.ServerRunsAtOnce()
 	}
 	for _, ag := range d.Agents() {
 		out.DelegatedAgents = append(out.DelegatedAgents, delegatedAgentState(ctx, deps, owner, ag, out.Agents, roles))
@@ -487,7 +523,7 @@ func previewChanges(c echo.Context, id string) []AgentSetupChange {
 
 // GetDelegation returns what the caller delegated to one add-on.
 // @Summary Read what you delegated to an add-on
-// @Description Returns the connection, the model and the saved agents with their allowed tools (delegatedAgents; agent and agentTools repeat the first) that the signed-in person delegated to the add-on, the ID the add-on uses for them, the delegated host operations the add-on asks for (connector.notify, connector.actions, model.chat, agent.run, agent.result, delegation.get), the person's connections that it may be given and, when it asks for agent.run, the person's own saved agents and the tools of one of them (toolChoices: of the agent in the "agent" query parameter, else of the delegated agent). An agent whose tools cannot be read now is marked (toolsUnavailable, toolChoicesUnavailable) and does not fail the read. severalAgents says that more than one agent may be chosen. With withAddon, withSkill or withGrant the tools and grants listed are those the agent would have after that change (the changes of the agent setup routes), so a person can tick tools before anything is saved; nothing is written, and a change the add-on does not suggest is 400. The other fields describe what is stored. An add-on that asks for none, or that the caller cannot see, is 404.
+// @Description Returns the connection, the model and the saved agents with their allowed tools (delegatedAgents; agent and agentTools repeat the first) that the signed-in person delegated to the add-on, the ID the add-on uses for them, the delegated host operations the add-on asks for (connector.notify, connector.actions, model.chat, agent.run, agent.result, delegation.get), the person's connections that it may be given and, when it asks for agent.run, the person's own saved agents and the tools of one of them (toolChoices: of the agent in the "agent" query parameter, else of the delegated agent). An agent whose tools cannot be read now is marked (toolsUnavailable, toolChoicesUnavailable) and does not fail the read. severalAgents says that more than one agent may be chosen. With withAddon, withSkill or withGrant the tools and grants listed are those the agent would have after that change (the changes of the agent setup routes), so a person can tick tools before anything is saved; nothing is written, and a change the add-on does not suggest is 400. The other fields describe what is stored. An add-on whose events name people to remind may be given the inbox, connections and their purposes with no delegated operation (asks is then empty). An add-on that asks for none and reminds nobody, or that the caller cannot see, is 404.
 // @Tags AddonNavigation
 // @Produce json
 // @Param id path string true "Add-on ID"
@@ -514,7 +550,7 @@ func GetDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 
 // PutDelegation sets what the caller delegates to an add-on.
 // @Summary Choose the connection, the model and the agents an add-on may use for you
-// @Description Delegates one connection of the signed-in person (connector.notify sends to its notification chat, and connector.actions reads the answers), one model (model.chat runs it as the person, against their usage and quota) and saved agents with the tools their runs may call (agent.run runs one as the person, unattended) to the add-on. With toolCalls the add-on may also run the ticked tools that only read itself, with no model (tool.call). With conversations it may post messages into the conversations in which the person used it (conversation.post). With inbox it may add notifications to the person's inbox (inbox.post). One agent is given with agent, agentTools, agentToolHashes and agentActs; several with delegatedAgents, at most 16, each checked in the same way, and only for an add-on that declares feature level 24. An already delegated agent whose tools cannot be read now is kept with at most the tools it already allows. With showToolNames the add-on is also told, by delegation.get, the names of the ticked tools that its runs would have and where each comes from. Each may be empty; the write replaces the whole delegation, except that a write without connections that names the same first connection keeps the stored connections, and an agent given without roles keeps its roles. The connection must be the person's own, the model one the person may use, the agent one of the person's own saved agents, and each tool one that the agent has. A tool the agent gains later is off until it is allowed here. Each tool is kept with who serves it and a digest of its definition, and the act grants the agent holds are kept as the most its runs hold: a tool that changes is off, and a grant the agent gains later is not held, until the person saves again (the read says reconfirm). The save carries what the person saw (agentToolHashes from the hash of each tool in toolChoices, and agentActs from toolActs); when the agent changed since, it is refused with 409 choice_changed. The add-on gets nothing it does not ask for. The write needs the person's own browser session (same-origin fetch with X-LocalAI-Confirm equal to the add-on ID): an API key, a bearer token, an MCP session or a tool call is refused with 403 not_human_surface, so no model or add-on can delegate for a person. The ID of the delegation stays the same across changes.
+// @Description Delegates one connection of the signed-in person (connector.notify sends to its notification chat, and connector.actions reads the answers), one model (model.chat runs it as the person, against their usage and quota) and saved agents with the tools their runs may call (agent.run runs one as the person, unattended) to the add-on. With toolCalls the add-on may also run the ticked tools that only read itself, with no model (tool.call). With conversations it may post messages into the conversations in which the person used it (conversation.post). With inbox it may add notifications to the person's inbox (inbox.post). One agent is given with agent, agentTools, agentToolHashes and agentActs; several with delegatedAgents, at most 16, each checked in the same way, and only for an add-on that declares feature level 24. An already delegated agent whose tools cannot be read now is kept with at most the tools it already allows. With showToolNames the add-on is also told, by delegation.get, the names of the ticked tools that its runs would have and where each comes from. Each may be empty; the write replaces the whole delegation, except that a write without connections that names the same first connection keeps the stored connections, and an agent given without roles keeps its roles. The connection must be the person's own, the model one the person may use, the agent one of the person's own saved agents, and each tool one that the agent has. A tool the agent gains later is off until it is allowed here. Each tool is kept with who serves it and a digest of its definition, and the act grants the agent holds are kept as the most its runs hold: a tool that changes is off, and a grant the agent gains later is not held, until the person saves again (the read says reconfirm). The save carries what the person saw (agentToolHashes from the hash of each tool in toolChoices, and agentActs from toolActs); when the agent changed since, it is refused with 409 choice_changed. An agent of delegatedAgents that the person did not look at is sent with keepChanged: its changed tools and the grants it held stay as stored, so the read still says reconfirm for it. The add-on gets nothing it does not ask for. The write needs the person's own browser session (same-origin fetch with X-LocalAI-Confirm equal to the add-on ID): an API key, a bearer token, an MCP session or a tool call is refused with 403 not_human_surface, so no model or add-on can delegate for a person. The ID of the delegation stays the same across changes.
 // @Tags AddonNavigation
 // @Accept json
 // @Produce json
@@ -551,14 +587,14 @@ func PutDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 		if err != nil {
 			return failure(c, 503, "Delegations unavailable")
 		}
-		if req.Connections == nil && req.Binding != "" && req.Binding == stored.Binding {
-			if kept := stored.Connections(); len(kept) > 1 || (len(kept) == 1 && len(kept[0].Purposes) > 0) {
+		if chose := stored.ForReminders(); req.Connections == nil && req.Binding != "" && req.Binding == chose.Binding {
+			if kept := chose.Connections(); len(kept) > 1 || (len(kept) == 1 && len(kept[0].Purposes) > 0) {
 				req.Connections = keptConnections(kept, asks.Delegation.PurposeIDs())
 			}
 		}
 		var conns []delegations.Connection
 		if len(req.Connections) > 0 {
-			if !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) {
+			if !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !asks.Reminders {
 				return failure(c, 400, "This add-on does not send messages")
 			}
 			if req.Binding != "" && req.Binding != req.Connections[0].Binding {
@@ -570,7 +606,7 @@ func PutDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 			}
 		}
 		if req.Binding != "" {
-			if !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !slices.Contains(asks.Ops, contract.ConnectorActionsOp) {
+			if !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !slices.Contains(asks.Ops, contract.ConnectorActionsOp) && !asks.Reminders {
 				return failure(c, 400, "This add-on does not ask for a connection")
 			}
 			if deps.Bindings == nil {
@@ -660,7 +696,7 @@ func PutDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 		if req.Conversations && !slices.Contains(asks.Ops, contract.ConversationPostOp) {
 			return failure(c, 400, "This add-on does not ask to write in your conversations")
 		}
-		if req.Inbox && !slices.Contains(asks.Ops, contract.InboxPostOp) && !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) {
+		if req.Inbox && !slices.Contains(asks.Ops, contract.InboxPostOp) && !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !asks.Reminders {
 			return failure(c, 400, "This add-on does not ask to notify you")
 		}
 		if req.Binding == "" && req.Model == "" && len(chosen) == 0 && !req.Conversations && !req.Inbox {
@@ -669,7 +705,16 @@ func PutDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 			}
 			return delegationView(c, deps, owner, id, asks)
 		}
-		if _, err := deps.Store.Put(ctx, owner, id, req.Binding, req.Model, time.Now()); err != nil {
+		// An add-on that asks for no operation which uses a choice, only for
+		// reminders, gets consent to reminders only: a later version that
+		// asks for such an operation does not inherit it.
+		binding := req.Binding
+		remindConnections := asks.Reminders && !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !slices.Contains(asks.Ops, contract.ConnectorActionsOp)
+		remindInbox := asks.Reminders && !slices.Contains(asks.Ops, contract.ConnectorNotifyOp) && !slices.Contains(asks.Ops, contract.InboxPostOp)
+		if remindConnections {
+			binding = ""
+		}
+		if _, err := deps.Store.Put(ctx, owner, id, binding, req.Model, time.Now()); err != nil {
 			return failure(c, 503, "Delegations unavailable")
 		}
 		var opts []delegations.SetOption
@@ -682,10 +727,19 @@ func PutDelegation(deps DelegationDeps, db *gorm.DB, opts ...Option) echo.Handle
 		if req.Conversations {
 			opts = append(opts, delegations.AllowConversations())
 		}
-		if req.Inbox {
+		switch {
+		case req.Inbox && remindInbox:
+			opts = append(opts, delegations.RemindInbox())
+		case req.Inbox:
 			opts = append(opts, delegations.AllowInbox())
 		}
-		if len(conns) > 0 {
+		switch {
+		case remindConnections && req.Binding != "":
+			if len(conns) == 0 {
+				conns = []delegations.Connection{{Binding: req.Binding}}
+			}
+			opts = append(opts, delegations.RemindThrough(conns))
+		case len(conns) > 0:
 			opts = append(opts, delegations.WithConnections(conns))
 		}
 		d, err := deps.Store.SetAgents(ctx, owner, id, chosen, time.Now(), opts...)
@@ -744,7 +798,25 @@ func checkAgentChoice(ctx context.Context, deps DelegationDeps, owner string, ow
 		}
 		out.Tools = append(out.Tools, delegations.AgentTool{Name: t.Name, Source: t.Origin, Hash: t.Hash})
 	}
+	if was, ok := stored.AgentByID(w.Agent); ok && w.KeepChanged {
+		keepWaiting(&out, was, now, w.AgentTools)
+	}
 	return out, "", nil
+}
+
+// keepWaiting carries over what still waits for the person's review of an
+// agent they did not look at: the grants stay those they approved and the
+// agent still has (a grant it lost is not kept, so that it does not come back
+// held when the agent gains it again), and each stored tool that changed stays as it was stored, which no longer matches the
+// tool offered, so no run gets it.
+func keepWaiting(out *delegations.DelegatedAgent, was delegations.DelegatedAgent, now AgentToolChoices, chosen []string) {
+	out.Acts = slices.DeleteFunc(slices.Clone(was.Acts), func(g string) bool { return !slices.Contains(now.Acts, g) })
+	for _, t := range was.Tools {
+		same := slices.ContainsFunc(now.Tools, func(o DelegationToolOption) bool { return o.Name == t.Name && o.Origin == t.Source && o.Hash == t.Hash })
+		if !same && !slices.Contains(chosen, t.Name) {
+			out.Tools = append(out.Tools, t)
+		}
+	}
 }
 
 // keepAgentChoice is the choice for an agent whose tools cannot be read now,
