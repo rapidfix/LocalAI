@@ -102,9 +102,20 @@ export function connectionsCall(view, connections) {
   return { binding, connections: connections.map(c => ({ binding: c.binding, purposes: c.every ? declared : c.purposes })) }
 }
 
+// The agents whose review a save must leave waiting: they have something to
+// confirm (stored, or named by `refused` after a refused save) and the person
+// did not open their tools (reviewed). A save with no edit and no tools opened
+// is the confirmation of all that is shown, except of the agents `held`: an
+// earlier save left them waiting, so only opening their tools settles them.
+export function unreviewedAgents(view, changes, { reviewed, held, refused = [] }) {
+  const all = changes.length > 0 || reviewed.size > 0
+  const asked = [...keptAgents(view).filter(a => a.reconfirm).map(a => a.agent), ...refused]
+  return new Set(asked.filter(id => !reviewed.has(id) && (all || held.has(id))))
+}
+
 // draftCall is the delegation call of a draft. The hashes and grants are those
-// of `choices`: what the person saw.
-export function draftCall(addonId, view, draft, choices, asks) {
+// of `choices`: what the person saw. The agents of `keep` stay as they wait.
+export function draftCall(addonId, view, draft, choices, asks, keep = new Set()) {
   const roles = (view?.roles || []).length > 0
   return {
     op: 'set', addonId, ...connectionsCall(view, draft.connections), model: draft.model, showToolNames: true,
@@ -113,6 +124,7 @@ export function draftCall(addonId, view, draft, choices, asks) {
     agents: draft.agents.filter(r => r.agent).map(r => ({
       agent: r.agent, agentTools: r.agentTools, toolChoices: choices[r.agent]?.tools || [], toolActs: choices[r.agent]?.acts || [], unavailable: choices[r.agent]?.unavailable,
       ...(roles ? { roles: r.roles || [] } : {}),
+      ...(keep.has(r.agent) ? { keepChanged: true } : {}),
     })),
   }
 }
@@ -143,11 +155,16 @@ export function assignRole(rows, role, agent, makeRow) {
 // The declared roles that no agent of the rows has.
 export const emptyRoles = (declared, rows) => (declared || []).filter(role => !rows.some(r => r.agent && (r.roles || []).includes(role.id)))
 
+// The person chose the inbox or a connection for reminders only and the add-on
+// now asks to use it itself.
+export const remindersOnly = (view) => Boolean(view?.inboxRemindersOnly || view?.connectionsRemindersOnly)
+
 // A stored choice that a save without edits confirms: an agent changed since,
-// or the add-on was never told the names of the ticked tools.
-export function needsConfirm(view, asks) {
+// the add-on was never told the names of the ticked tools, or part of it is for
+// reminders only (remindersOnly).
+export function needsConfirm(view, asks, keep = new Set()) {
   const kept = keptAgents(view)
-  return kept.some(a => a.reconfirm) || Boolean(asks.agent && kept.length > 0 && !view?.toolNamesShown)
+  return remindersOnly(view) || kept.some(a => a.reconfirm && !keep.has(a.agent)) || Boolean(asks.agent && kept.length > 0 && !view?.toolNamesShown)
 }
 
 // The add-on's own tools are named addon__<id>__<tool>.
@@ -231,6 +248,9 @@ export function chosenSignature(view) {
 export function undoCall(addonId, before, choices, after = null) {
   if (!before) return null
   if (!before.delegation) return { op: 'clear', addonId }
+  // A save cannot store a choice as one for reminders only again: sending it
+  // back would let the add-on use it.
+  if (remindersOnly(before)) return null
   const kept = keptAgents(before)
   if (kept.some(a => a.reconfirm || a.toolsUnavailable || !choices?.[a.agent] || choices[a.agent].unavailable)) return null
   if (kept.length > 1 && !before.severalAgents) return null

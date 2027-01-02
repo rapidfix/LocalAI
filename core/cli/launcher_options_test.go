@@ -154,6 +154,8 @@ var launcherRuntimeFlags = map[string]string{
 	"watchdog-busy-timeout":                "watchdog_busy_timeout",
 	"watchdog-idle-timeout":                "watchdog_idle_timeout",
 	"watchdog-interval":                    "watchdog_interval",
+	"worker-history-daily-retention-days":  "worker_history_daily_retention_days",
+	"worker-history-retention-days":        "worker_history_retention_days",
 }
 
 // Fields of runtime_settings.json that no flag sets: the web app owns them.
@@ -200,8 +202,11 @@ var launcherNoFlagRuntimeKeys = []string{
 	"chats_trigger_max_daily_cap",
 	"chats_addon_runs_per_hour",
 	"chats_addon_runs_at_once",
+	"chats_agent_runs_at_once",
 	"chats_addon_tool_calls_per_hour",
 	"chats_addon_tool_calls_at_once",
+	"chats_mcp_result_max_files",
+	"chats_mcp_result_max_mb",
 	"chats_saved_agents",
 	"plugins_user_installs",
 	"plugins_model_tiers",

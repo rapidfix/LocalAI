@@ -704,6 +704,8 @@ func API(application *application.Application) (*echo.Echo, error) {
 		if err := application.RegisterAddonDelegated(); err != nil {
 			return nil, err
 		}
+		// The notification center and the connectors exist by now.
+		application.StartAddonReminders()
 	} else {
 		routes.RegisterAddonsUnavailable(e, "/api/fine-tuning")
 		routes.RegisterAddonsUnavailable(e, "/api/quantization")
@@ -731,6 +733,9 @@ func API(application *application.Application) (*echo.Echo, error) {
 		registerOpts = append(registerOpts, localai.WithWorkerPeers(application))
 		// Backend nodes learn the model-split workers attached to them.
 		registerOpts = append(registerOpts, localai.WithSplitNodes(application))
+		// The storage reclaim of a worker asks about its staged models.
+		registerOpts = append(registerOpts, localai.WithStagedModels(application))
+		registerOpts = append(registerOpts, localai.WithNodeStorage(application.NodeStorage()))
 		// The node list shows the route state the health monitor judges by.
 		if d.Health != nil {
 			registerOpts = append(registerOpts, localai.WithRouteStates(d.Health.RouteJudge()))

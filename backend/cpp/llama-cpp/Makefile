@@ -1,5 +1,4 @@
-
-LLAMA_VERSION?=aa16847d7c49c1094d076dc8e1cdd2413b485a98
+LLAMA_VERSION?=87fc32a540247fdf74e0f34ed534b6790ed2501b
 LLAMA_REPO?=https://github.com/ggerganov/llama.cpp
 
 CMAKE_ARGS?=

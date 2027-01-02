@@ -18,11 +18,13 @@ import (
 // does not grow. Other chats get nothing. canWrite says whether the chat can
 // make a file at all.
 func (s *Service) connectorBlock(ctx context.Context, rec session.ChatRecord, canWrite bool) string {
-	if rec.Origin != session.OriginConnector {
+	// A sub-agent answers its parent, not the person.
+	if rec.Origin != session.OriginConnector || rec.Kind == session.KindSubAgent {
 		return ""
 	}
 	platform := "a messaging app"
 	sends, known := false, false
+	turnsOnly := s.connectors != nil && s.connectors.o.TurnsOnly
 	var limits FileLimits
 	if c := s.connectors; c != nil {
 		if b, err := c.o.Store.GetBinding(ctx, rec.OriginID); err == nil {
@@ -44,6 +46,8 @@ func (s *Service) connectorBlock(ctx context.Context, rec session.ChatRecord, ca
 		sb.WriteString(" Never tell them a file path.")
 	case !sends:
 		sb.WriteString(" Files are NOT sent to them: paste short content in the answer, or say you cannot attach a file. Never tell them a file path.")
+	case turnsOnly:
+		sb.WriteString(" Files you make or change in a turn are attached to your answer automatically. A file that this turn did not change cannot be sent from here. Never tell them a file path.")
 	default:
 		fmt.Fprintf(&sb, " Files you make or change in a turn are attached to your answer automatically. To give them a file that already exists, call %s with its path."+
 			" Use the exact path your file tools or bash showed, for a file in a folder you were given too."+

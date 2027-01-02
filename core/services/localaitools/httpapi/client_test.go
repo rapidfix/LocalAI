@@ -330,6 +330,27 @@ var _ = Describe("httpapi.Client against the LocalAI admin REST surface", func()
 		})
 	})
 
+	Describe("GetWorkerHistory", func() {
+		It("reads this machine when the server has no node routes", func() {
+			var asked []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				asked = append(asked, r.URL.RequestURI())
+				if r.URL.Path != "/api/resources/history/daily" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(`{"stored":true,"days":[{"date":"2026-03-09","partial":false,"summary":null},{"date":"2026-03-10","partial":true,"summary":{"tokens":12}}],"last_7_days":{"days_with_data":1,"summary":{"tokens":12}},"previous_7_days":{"days_with_data":0,"summary":null}}`))
+			}))
+			DeferCleanup(srv.Close)
+			got, err := New(srv.URL, "").GetWorkerHistory(ctx, localaitools.WorkerHistoryQuery{Days: 14})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(asked).To(Equal([]string{"/api/nodes/history/daily?days=14", "/api/resources/history/daily?days=14"}))
+			Expect(got.Days).To(HaveLen(1))
+			Expect(got.Days[0].Tokens).To(Equal(new(12.0)))
+			Expect(got.Last7Days.DaysWithData).To(Equal(1))
+		})
+	})
+
 	Describe("ListNodes", func() {
 		It("carries the live state of each route of a node", func() {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1438,12 +1459,12 @@ var _ = Describe("Storage reclaim", func() {
 		Expect(st.Categories).To(HaveLen(1))
 		Expect(st.Categories[0].UsedBytes).To(Equal(int64(7)))
 
-		plan, err := c.StorageReclaim(context.Background(), "models", true)
+		plan, err := c.StorageReclaim(context.Background(), "models", true, 0)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(plan.Evict).To(HaveLen(1))
 		Expect(body).To(Equal(map[string]any{"category": "models", "dry_run": true}))
 
-		_, err = c.StorageReclaim(context.Background(), "models", false)
+		_, err = c.StorageReclaim(context.Background(), "models", false, 0)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(body["dry_run"]).To(BeFalse())
 		Expect(seen).To(Equal([]string{"GET /api/storage", "POST /api/storage/reclaim", "POST /api/storage/reclaim"}))
@@ -1455,7 +1476,7 @@ var _ = Describe("Storage reclaim", func() {
 			_, _ = w.Write([]byte(`{"error":{"type":"storage_limit","category":"models","needed":0,"limit":100}}`))
 		}))
 		DeferCleanup(srv.Close)
-		_, err := New(srv.URL, "").StorageReclaim(context.Background(), "models", false)
+		_, err := New(srv.URL, "").StorageReclaim(context.Background(), "models", false, 0)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("storage_limit"))
 	})

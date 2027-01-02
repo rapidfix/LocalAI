@@ -169,6 +169,10 @@ type RuntimeSettings struct {
 	ChatsEgressExtraRegistries *string `json:"chats_egress_extra_registries,omitempty"` // host names added to the package registries, comma separated
 	ChatsEgressAllowedHosts    *string `json:"chats_egress_allowed_hosts,omitempty"`    // exact hosts (host or host:port) always allowed with the network on, comma separated
 	ChatsEgressAuditDays       *int    `json:"chats_egress_audit_days,omitempty"`       // days the network and host-command audits keep a line, 1 to 365 (default: 30)
+	// The retention of the worker history, 1 to 90 days: the 5-minute rows
+	// (default: 7) and the daily rows (default: 90). Read at each cleanup.
+	WorkerHistoryRetentionDays      *int `json:"worker_history_retention_days,omitempty"`
+	WorkerHistoryDailyRetentionDays *int `json:"worker_history_daily_retention_days,omitempty"`
 	// The step limit of the tool loop of one chat turn, 1 to 500 (default:
 	// 40). Read at each turn.
 	ChatsMaxIterations *int `json:"chats_max_iterations,omitempty"`
@@ -204,11 +208,20 @@ type RuntimeSettings struct {
 	// default 4). Read at each start.
 	ChatsAddonRunsPerHour *int `json:"chats_addon_runs_per_hour,omitempty"`
 	ChatsAddonRunsAtOnce  *int `json:"chats_addon_runs_at_once,omitempty"`
+	// The most runs of saved agents that may go at once on the whole server,
+	// from chats, triggers and add-ons (1 to 1000, default 32). An agent's own
+	// limit cannot be higher. Read at each start.
+	ChatsAgentRunsAtOnce *int `json:"chats_agent_runs_at_once,omitempty"`
 	// The tools that one person's delegation to an add-on may call directly
 	// in an hour (1 to 10000, default 600) and at once (1 to 32, default 4).
 	// Read at each call.
 	ChatsAddonToolCallsPerHour *int `json:"chats_addon_tool_calls_per_hour,omitempty"`
 	ChatsAddonToolCallsAtOnce  *int `json:"chats_addon_tool_calls_at_once,omitempty"`
+	// The files kept from one result of a connector tool: how many (1 to 100,
+	// default 10) and the MiB of all of them together (1 to 1024, default 64).
+	// Read at each call.
+	ChatsMCPResultMaxFiles *int `json:"chats_mcp_result_max_files,omitempty"`
+	ChatsMCPResultMaxMB    *int `json:"chats_mcp_result_max_mb,omitempty"`
 	// Let a chat that switches it on call the user's saved agents as
 	// sub-agents (default: true). Read at each turn.
 	ChatsSavedAgents *bool `json:"chats_saved_agents,omitempty"`

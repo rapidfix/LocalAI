@@ -17,6 +17,7 @@ import (
 	"github.com/mudler/LocalAI/pkg/downloader"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/modelartifacts"
+	"github.com/mudler/LocalAI/pkg/modelscan"
 	"github.com/mudler/LocalAI/pkg/oci"
 	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/LocalAI/pkg/utils"
@@ -528,6 +529,10 @@ func buildGalleryInstall(ctx context.Context, basePath string, parent, model *Ga
 	return &GalleryInstall{Name: installName, Config: config, Overrides: model.Overrides, Origin: origin}, nil
 }
 
+// ErrModelNotFound means no configured gallery has an entry with the requested
+// name. It is permanent for that name: retrying the same request cannot succeed.
+var ErrModelNotFound = errors.New("no model found")
+
 // Installs a model from the gallery
 func InstallModelFromGallery(
 	ctx context.Context,
@@ -562,14 +567,14 @@ func InstallModelFromGallery(
 		return nil
 	}
 
-	models, err := AvailableGalleryModels(modelGalleries, systemState)
+	models, _, err := AvailableGalleryModels(modelGalleries, systemState)
 	if err != nil {
 		return err
 	}
 
 	model := FindGalleryElement(models, name)
 	if model == nil {
-		return fmt.Errorf("no model found with name %q", name)
+		return fmt.Errorf("%w with name %q", ErrModelNotFound, name)
 	}
 
 	// An entry without variants is installed directly. An entry with them is
@@ -879,7 +884,7 @@ func InstallModel(ctx context.Context, systemState *system.SystemState, nameOver
 			SHA256:        file.SHA256,
 			FileIndex:     i,
 			TotalFiles:    len(config.Files),
-			AfterDownload: checkOCIModelFile(file),
+			AfterDownload: afterDownloadChecks(ctx, file),
 		})
 	}
 	if err := reserveSpace(ctx, installOptions.spaceReserver, installOptions.spaceReserveOn, tasks); err != nil {
@@ -1277,7 +1282,7 @@ func strataPackDirs(systemState *system.SystemState, name string) []string {
 // This is ***NEVER*** going to be perfect or finished.
 // This is a BEST EFFORT function to surface known-vulnerable models to users.
 func SafetyScanGalleryModels(galleries []lconfig.Gallery, systemState *system.SystemState) error {
-	galleryModels, err := AvailableGalleryModels(galleries, systemState)
+	galleryModels, _, err := AvailableGalleryModels(galleries, systemState)
 	if err != nil {
 		return err
 	}
@@ -1368,6 +1373,22 @@ func ClusterResolveEnv(ctx context.Context, systemState *system.SystemState, ava
 	}
 
 	return env
+}
+
+// afterDownloadChecks returns the post-download hook for a file: the OCI GGUF
+// check, then the native GGUF malware scan. The scan only warns; it never
+// removes the file or fails the install.
+func afterDownloadChecks(ctx context.Context, file File) func(string) error {
+	ociCheck := checkOCIModelFile(file)
+	return func(path string) error {
+		if ociCheck != nil {
+			if err := ociCheck(path); err != nil {
+				return err
+			}
+		}
+		modelscan.CheckDownloadedContext(ctx, path, xlog.Warn)
+		return nil
+	}
 }
 
 // checkOCIModelFile returns the post-download check for a file that comes from

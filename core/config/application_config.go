@@ -539,6 +539,14 @@ type ApplicationConfig struct {
 	ChatsEgressAllowedHosts    string
 	ChatsEgressAuditDays       int
 
+	// WorkerHistoryRetentionDays is how long the 5-minute rows of the worker
+	// history are kept (0: DefaultWorkerHistoryDays), and
+	// WorkerHistoryDailyRetentionDays how long the daily rows are
+	// (0: DefaultWorkerHistoryDailyDays). Runtime-settable via /api/settings
+	// and read at each cleanup. Guarded by chatsLimitsMu.
+	WorkerHistoryRetentionDays      int
+	WorkerHistoryDailyRetentionDays int
+
 	// chatsLimitsMu guards ChatsEgressAuditDays and the chats_loop_* limits.
 	// Background goroutines (the audit prune, the loop runner) read them
 	// while a settings POST rewrites them; use the Effective getters and the
@@ -591,12 +599,25 @@ type ApplicationConfig struct {
 	ChatsAddonRunsPerHour int
 	ChatsAddonRunsAtOnce  int
 
+	// The most runs of saved agents that may go at the same time on this
+	// server, from chats, triggers and add-ons, for all people. Zero means
+	// the default. Runtime-settable via /api/settings (chats_agent_runs_at_once);
+	// read at each start. An agent's own "runs at once" is capped by it.
+	ChatsAgentRunsAtOnce int
+
 	// The limits of the direct tool calls of one delegation to an add-on
 	// (tool.call). Zero means the default. Runtime-settable via /api/settings
 	// (chats_addon_tool_calls_per_hour, chats_addon_tool_calls_at_once);
 	// read at each call.
 	ChatsAddonToolCallsPerHour int
 	ChatsAddonToolCallsAtOnce  int
+
+	// The limits of the files kept from one result of a connector tool: how
+	// many, and the MiB of all of them together. Zero means the default.
+	// Runtime-settable via /api/settings (chats_mcp_result_max_files,
+	// chats_mcp_result_max_mb); read at each call.
+	ChatsMCPResultMaxFiles int
+	ChatsMCPResultMaxMB    int
 
 	// DisableChatsSavedAgents switches off, for every chat, the saved agents
 	// as sub-agents (list_agents and the agent argument of spawn_agent).
@@ -2039,11 +2060,38 @@ const (
 	DefaultChatsAddonRunsAtOnce  = 4
 	MaxChatsAddonRunsAtOnce      = 32
 
+	// The server-wide limit of runs of saved agents at once, whatever starts
+	// them.
+	DefaultChatsAgentRunsAtOnce = 32
+	MaxChatsAgentRunsAtOnce     = 1000
+
 	DefaultChatsAddonToolCallsPerHour = 600
 	MaxChatsAddonToolCallsPerHour     = 10000
 	DefaultChatsAddonToolCallsAtOnce  = 4
 	MaxChatsAddonToolCallsAtOnce      = 32
+
+	DefaultChatsMCPResultMaxFiles = 10
+	MaxChatsMCPResultMaxFiles     = 100
+	// A result is held in memory while its files are saved.
+	DefaultChatsMCPResultMaxMB = 64
+	MaxChatsMCPResultMaxMB     = 1024
 )
+
+// EffectiveChatsMCPResultMaxFiles is chats_mcp_result_max_files as it applies
+// now: the most files kept from one result of a connector tool.
+func (o *ApplicationConfig) EffectiveChatsMCPResultMaxFiles() int {
+	o.chatsLimitsMu.RLock()
+	defer o.chatsLimitsMu.RUnlock()
+	return inRange(o.ChatsMCPResultMaxFiles, MaxChatsMCPResultMaxFiles, DefaultChatsMCPResultMaxFiles)
+}
+
+// EffectiveChatsMCPResultMaxMB is chats_mcp_result_max_mb as it applies now:
+// the most MiB of files kept from one result of a connector tool.
+func (o *ApplicationConfig) EffectiveChatsMCPResultMaxMB() int {
+	o.chatsLimitsMu.RLock()
+	defer o.chatsLimitsMu.RUnlock()
+	return inRange(o.ChatsMCPResultMaxMB, MaxChatsMCPResultMaxMB, DefaultChatsMCPResultMaxMB)
+}
 
 // EffectiveChatsAddonToolCallsPerHour is chats_addon_tool_calls_per_hour as it
 // applies now: the most tool calls one delegation to an add-on may make in an
@@ -2075,6 +2123,14 @@ func (o *ApplicationConfig) EffectiveChatsAddonRunsAtOnce() int {
 	o.chatsLimitsMu.RLock()
 	defer o.chatsLimitsMu.RUnlock()
 	return inRange(o.ChatsAddonRunsAtOnce, MaxChatsAddonRunsAtOnce, DefaultChatsAddonRunsAtOnce)
+}
+
+// EffectiveChatsAgentRunsAtOnce is chats_agent_runs_at_once as it applies now:
+// the most runs of saved agents that may go at once on this server.
+func (o *ApplicationConfig) EffectiveChatsAgentRunsAtOnce() int {
+	o.chatsLimitsMu.RLock()
+	defer o.chatsLimitsMu.RUnlock()
+	return inRange(o.ChatsAgentRunsAtOnce, MaxChatsAgentRunsAtOnce, DefaultChatsAgentRunsAtOnce)
 }
 
 // Bounds of chats_index_max_text_bytes.
@@ -2169,6 +2225,49 @@ func (o *ApplicationConfig) EffectiveChatsEgressAuditDays() int {
 		return DefaultChatsEgressAuditDays
 	}
 	return o.ChatsEgressAuditDays
+}
+
+// Defaults and bounds of worker_history_retention_days and
+// worker_history_daily_retention_days.
+const (
+	DefaultWorkerHistoryDays      = 7
+	DefaultWorkerHistoryDailyDays = 90
+	MaxWorkerHistoryDays          = 90
+)
+
+func (o *ApplicationConfig) setWorkerHistoryRetentionDays(v int) {
+	o.chatsLimitsMu.Lock()
+	o.WorkerHistoryRetentionDays = v
+	o.chatsLimitsMu.Unlock()
+}
+
+func (o *ApplicationConfig) setWorkerHistoryDailyRetentionDays(v int) {
+	o.chatsLimitsMu.Lock()
+	o.WorkerHistoryDailyRetentionDays = v
+	o.chatsLimitsMu.Unlock()
+}
+
+// EffectiveWorkerHistoryRetention is the days that the 5-minute and the daily
+// rows of the worker history are kept now.
+func (o *ApplicationConfig) EffectiveWorkerHistoryRetention() (intervalDays, dailyDays int) {
+	o.chatsLimitsMu.RLock()
+	defer o.chatsLimitsMu.RUnlock()
+	intervalDays, dailyDays = o.WorkerHistoryRetentionDays, o.WorkerHistoryDailyRetentionDays
+	if intervalDays < 1 || intervalDays > MaxWorkerHistoryDays {
+		intervalDays = DefaultWorkerHistoryDays
+	}
+	if dailyDays < 1 || dailyDays > MaxWorkerHistoryDays {
+		dailyDays = DefaultWorkerHistoryDailyDays
+	}
+	return intervalDays, dailyDays
+}
+
+// WithWorkerHistoryRetention sets the retention of the worker history in days.
+// 0 keeps the default.
+func WithWorkerHistoryRetention(intervalDays, dailyDays int) AppOption {
+	return func(o *ApplicationConfig) {
+		o.WorkerHistoryRetentionDays, o.WorkerHistoryDailyRetentionDays = intervalDays, dailyDays
+	}
 }
 
 // Defaults and bounds of chats_goal_max_turns and chats_goal_max_steps.

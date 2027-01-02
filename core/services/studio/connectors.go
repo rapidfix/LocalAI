@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/mudler/LocalAI/core/services/addons/delegations"
+	"github.com/mudler/LocalAI/core/services/addons/reminders"
 	"io"
 	"log/slog"
 	"slices"
@@ -116,6 +117,11 @@ type ConnectorOptions struct {
 	OAuthDescriptor func(ctx context.Context, addonID string) (contract.OAuthDescriptor, error)
 	// TokenClient calls the token endpoints. Nil: oauthtoken.New.
 	TokenClient *oauthtoken.Client
+	// TurnsOnly is set in a process that runs turns and no bindings (a chat
+	// worker): Run is never called there, and the answers that senders get are
+	// written by another process, which cannot see the files a turn here marks.
+	// So attach_file is not offered.
+	TurnsOnly bool
 	// InstanceID names this process in the lease of a grant. Empty: a
 	// random name.
 	InstanceID string
@@ -126,7 +132,11 @@ type ConnectorOptions struct {
 	// a delegation (connector.notify). A tap or a reply word on one of them is
 	// handed to that add-on. Nil: such actions are answered as unknown.
 	AddonActions delegations.Store
-	Logger       *slog.Logger
+	// Reminders keeps the reminders of the things that add-ons report; the
+	// buttons of their messages are answered from it. Nil: they are answered
+	// as gone.
+	Reminders reminders.Store
+	Logger    *slog.Logger
 }
 
 // Connectors runs the bindings of the chats. A message becomes a chat of the
@@ -214,10 +224,6 @@ type senderState struct {
 	// lockout after too many.
 	failures    []time.Time
 	lockedUntil time.Time
-	// grant is what the senders of the running turn of a conversation may
-	// do: the intersection over the messages the turn took. Nil while no turn
-	// runs.
-	grant *turnGrant
 	// joining counts the messages that found a reply running and are on their
 	// way to the chat. The reply may not give the chat up while one is: the
 	// turn it starts would have no reply to carry its answer.
@@ -819,6 +825,12 @@ func (c *Connectors) windowEnded(ctx context.Context, b connectors.Binding, m co
 	return false
 }
 
+// letsIn reports whether the allowlist of the connection lets the sender use
+// the bot from the chat.
+func letsIn(b connectors.Binding, senderID, username, chat string, direct bool) bool {
+	return b.AcceptAny || b.Allows(senderID, username) || (!direct && b.Allows(chat, ""))
+}
+
 // handle takes one message of a sender.
 func (c *Connectors) handle(ctx context.Context, b connectors.Binding, token string, m contract.ConnectorMessage) {
 	if b.CredentialsOnly() {
@@ -828,7 +840,7 @@ func (c *Connectors) handle(ctx context.Context, b connectors.Binding, token str
 	// A message is answered when it is direct, or names the bot in a group.
 	// An entry of the allowlist names the sender or the chat: a listed group
 	// lets everyone in it talk to the bot.
-	allowed := (m.Direct || m.Mention) && (b.AcceptAny || b.Allows(senderID, m.SenderUsername) || (!m.Direct && b.Allows(m.Chat, "")))
+	allowed := (m.Direct || m.Mention) && letsIn(b, senderID, m.SenderUsername, m.Chat, m.Direct)
 	name := m.SenderName
 	if name == "" {
 		name = m.SenderUsername
@@ -979,7 +991,7 @@ func (c *Connectors) handle(ctx context.Context, b connectors.Binding, token str
 	who := turnWho{Sender: c.senderFor(b, m)}
 	if created {
 		var st threadStats
-		earlier, st = c.threadDirective(ctx, b, token, m)
+		earlier, st, who.ThreadFrom = c.threadDirective(ctx, b, token, m)
 		if earlier != "" {
 			who.Thread, who.ThreadLines, who.ThreadCut = earlier, st.Lines, st.Truncated
 		}
@@ -1256,9 +1268,11 @@ func (c *Connectors) followAgentModel(ctx context.Context, b connectors.Binding,
 // back. One reply goroutine serves a conversation at a time: it sends the
 // answer of each turn until the chat is idle.
 func (c *Connectors) deliver(ctx context.Context, b connectors.Binding, token string, m contract.ConnectorMessage, st *senderState, chatID string, up []session.Upload, earlier string) {
-	// What the sender may do in this turn. A message that joins a turn that
-	// runs, or waits for the next, narrows the grant to what both senders may
-	// do: a turn never does more for one sender than it may for another.
+	// What the sender of this message may do. The grant goes with the
+	// message: the chat keeps it with the message when it waits, and the turn
+	// that carries the message holds the intersection over all its messages
+	// (see accessState.carried). The state of the reply is not the place for
+	// it, so a message of another sender never runs under this grant.
 	grant := c.grantFor(ctx, b, m)
 	c.smu.Lock()
 	was := st.active
@@ -1266,12 +1280,7 @@ func (c *Connectors) deliver(ctx context.Context, b connectors.Binding, token st
 	if was {
 		st.joining++
 	}
-	if was && st.grant != nil {
-		grant = st.grant.merge(grant)
-	}
-	st.grant = &grant
 	c.smu.Unlock()
-	c.svc.access.set(chatID, grant)
 	ctx = withTurnGrant(ctx, grant)
 	if was && c.beforeJoin != nil {
 		c.beforeJoin()
@@ -1282,7 +1291,7 @@ func (c *Connectors) deliver(ctx context.Context, b connectors.Binding, token st
 		var err error
 		if events, cancel, err = c.svc.Events(ctx, b.Owner, chatID); err != nil {
 			c.smu.Lock()
-			st.active, st.grant = false, nil
+			st.active = false
 			c.smu.Unlock()
 			c.svc.access.clear(chatID)
 			c.say(b, token, m.Chat, m.Thread, c.voice(ctx, b, m.SenderID, m.Chat).T("unavailable"))
@@ -1299,7 +1308,7 @@ func (c *Connectors) deliver(ctx context.Context, b connectors.Binding, token st
 		if !was {
 			cancel()
 			c.smu.Lock()
-			st.active, st.grant = false, nil
+			st.active = false
 			c.smu.Unlock()
 			c.svc.access.clear(chatID)
 		}
@@ -1332,7 +1341,7 @@ func (c *Connectors) deliver(ctx context.Context, b connectors.Binding, token st
 		// Closed meanwhile: give up the reply.
 		cancel()
 		c.smu.Lock()
-		st.active, st.grant = false, nil
+		st.active = false
 		c.smu.Unlock()
 		c.svc.access.clear(chatID)
 	}
@@ -1462,7 +1471,7 @@ func (c *Connectors) settled(b connectors.Binding, st *senderState, chatID strin
 			return false
 		}
 	}
-	st.active, st.grant = false, nil
+	st.active = false
 	c.smu.Unlock()
 	c.svc.access.clear(chatID)
 	return true

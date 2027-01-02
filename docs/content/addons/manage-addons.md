@@ -230,6 +230,43 @@ page, and the list is read again.
 The Open link points at `/app/addons/{id}/{page}`, the page of the add-on described in
 [Add-on pages]({{% relref "/addons/contract-reference/apps-and-pages#add-on-pages" %}}) below.
 
+### The Installed list: attention, views and bulk actions
+
+The Installed tab draws its rows on the page itself, with a hairline between them. The state
+of a row is a dot and a word. Only a state that needs a person is coloured: amber for **Needs
+setup** and **Waiting for approval**, red for **Failed**, and the accent colour for an update.
+
+When something needs a person, one strip above the list names it: a failed add-on, a
+connection that needs setup, or a new version that waits for approval. One item shows its
+sentence and its action. Several items show a count, one sentence, and **Review all**, which
+opens a list with one line and one action per item. Each row keeps its own action, and the
+decision (**Set up**, **Review and approve**) is the filled button.
+
+The toolbar has the search box, the **All**, **Running** and **Off** filter and an **Updates**
+button with the number of add-ons that have an update. The **List** and **Table** switch
+chooses the view. The choice is kept in the browser. On a narrow screen only the list is
+shown.
+
+The table has the columns Name, State, What it adds, Version and Source. Name, State and
+Version sort: a click sorts ascending, a second click descending and a third click returns to
+the order of the list. The sorted column has `aria-sort`. Each row has a checkbox, and the
+header checkbox selects every row that is shown. A selection shows a bar with the actions
+that fit it, with the number of add-ons each applies to:
+
+- **Update** applies to the add-ons that have an update the page can start.
+- **Turn on** and **Turn off** apply to the add-ons in the matching state.
+- **Remove** asks first, names the number of add-ons and lists them.
+
+An action runs as a sequence, one add-on at a time, and each row shows its progress. If one
+add-on fails, the others still run. The failed row stays selected and keeps its reason until
+the summary is closed. These actions are for administrators.
+
+On **Find add-ons**, a card is outlined and takes a fill when the pointer or the keyboard
+focus is on it. The **Add to queue** checkbox shows at the corner of the card then, and it is
+always shown on a touch screen. **Details** opens a side sheet with what the add-on adds and
+its facts. When no update check has run, a quiet line next to the result count says so, with
+**Check now**.
+
 ### The page of an add-on
 
 Each installed add-on has a page at `/app/addons/<id>`. Its header has the name, the state,
@@ -353,6 +390,11 @@ unpacked trees or copies of its programs, so a backup and the time the add-on is
 it do not grow with them. The backup `manifest.json` lists them under `cache`. The owner's access state (resources and shares), the proposals
 of the add-on and the conversation selections are copied beside it.
 
+A server binary built without cgo, as the released binaries are, reads databases with SQLite
+3.41. It cannot back up a database whose schema needs a later release, for example
+`concat()`, `octet_length()` or JSONB, so an upgrade of that add-on is refused. The
+container images are built with cgo and do not have this limit.
+
 Ordinary files are copied sparsely so holes in files such as Sandbox VM disks do not
 become allocated zero-filled regions in the backup. Their logical size and digest stay
 the same. The free-space check counts the space each file has allocated, not its
@@ -388,6 +430,9 @@ recorded before it runs:
    same add-on from the same source and channel with the same verification level. A
    different one is refused before anything stops. The same rule holds for a reinstall of
    retained data. A package that declares an older data format than the data is refused.
+   The one exception is an administrator's [move of an uploaded add-on to a
+   library]({{% relref "/addons/install-and-update" %}}#move-an-uploaded-add-on-to-a-library),
+   which also puts the backup back after a candidate that fails with a new data format.
 2. Admission is blocked, proposals are invalidated, admitted work drains and the add-on
    stops.
 3. A verified backup is made.

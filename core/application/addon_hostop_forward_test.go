@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,9 @@ import (
 	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/nodes"
 	"github.com/mudler/LocalAI/core/services/studio"
+	"github.com/mudler/LocalAI/core/services/studio/connectors"
 	"github.com/mudler/LocalAI/core/services/tunnel"
+	"github.com/mudler/LocalAI/pkg/addons/contract"
 )
 
 // fakeQueue is the owner's bus: one request goes to a frontend, or fails.
@@ -87,6 +90,40 @@ var _ = Describe("the host operations that a dedicated add-on owner hands to a f
 		_, found, err := r.AgentName(context.Background(), "ann", "ag")
 		Expect(found).To(BeFalse())
 		Expect(err).NotTo(HaveOccurred(), "the frontend answered: it knows no such agent")
+	})
+
+	It("asks a frontend for the resource limit of an agent, for one add-on, and reads none as none", func() {
+		var got hostOpRequest
+		var ids hostOpIDs
+		reply := `{"limit":{"resources":[{"resourceId":"r1","mode":"write"}]}}`
+		q := &fakeQueue{serve: func(data []byte) []byte {
+			Expect(json.Unmarshal(data, &got)).To(Succeed())
+			Expect(json.Unmarshal(got.Body, &ids)).To(Succeed())
+			out, _ := json.Marshal(hostOpReply{Body: json.RawMessage(reply)})
+			return out
+		}}
+		r := addonRemoteOps{bus: q}
+		lim, err := r.AgentLimit(context.Background(), "ann", "ag", "notes")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Op).To(Equal("agent.limit"))
+		Expect(got.Owner).To(Equal("ann"))
+		Expect(ids).To(Equal(hostOpIDs{AgentID: "ag", AddonID: "notes"}))
+		Expect(lim).To(Equal(&contract.AgentLimit{Resources: []contract.AgentLimitEntry{{ResourceID: "r1", Mode: "write"}}}))
+		reply = `{}`
+		lim, err = r.AgentLimit(context.Background(), "ann", "ag", "notes")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lim).To(BeNil())
+		var long []contract.AgentLimitEntry
+		for i := 0; i <= contract.MaxAgentLimitEntries; i++ {
+			long = append(long, contract.AgentLimitEntry{ResourceID: fmt.Sprintf("r%03d", i), Mode: "read"})
+		}
+		b, _ := json.Marshal(hostOpLimit{Limit: &contract.AgentLimit{Resources: long}})
+		reply = string(b)
+		lim, err = r.AgentLimit(context.Background(), "ann", "ag", "notes")
+		Expect(err).To(MatchError(contract.ErrAgentLimitInvalid), "a limit that cannot be sent is not read as no limit")
+		Expect(lim).To(BeNil())
+		_, err = addonRemoteOps{bus: &fakeQueue{err: messaging.ErrNoResponders}}.AgentLimit(context.Background(), "ann", "ag", "notes")
+		Expect(err).To(MatchError(ContainSubstring("no frontend answered")), "an outage is not read as no limit")
 	})
 
 	It("maps the errors of the operations to the errors of a combined process", func() {
@@ -196,7 +233,7 @@ var _ = Describe("the host operations that a dedicated add-on owner hands to a f
 			_, err := r.Start(context.Background(), "ann", hostops.AgentRunStart{})
 			Expect(errors.Is(err, hostops.ErrConflict)).To(BeTrue())
 			Expect(err.Error()).To(ContainSubstring("may have run"))
-			_, err = r.Post(context.Background(), "ann", hostops.ConversationMessage{})
+			_, _, err = r.Post(context.Background(), "ann", hostops.ConversationMessage{})
 			Expect(err.Error()).To(ContainSubstring("may have run"))
 			Expect(q.calls.Load()).To(Equal(int32(2)), "one request for each call")
 		})
@@ -414,3 +451,32 @@ func (f *fakePeers) Request(_ context.Context, target, _ string, _ []byte, _ int
 	f.calls.Add(1)
 	return f.reply(target)
 }
+
+var _ = Describe("the files of a conversation post that an add-on owner forwards", func() {
+	It("sends the copies and gets what became of each", func() {
+		var got hostOpPost
+		q := &fakeQueue{serve: func(data []byte) []byte {
+			var req hostOpRequest
+			Expect(json.Unmarshal(data, &req)).To(Succeed())
+			Expect(json.Unmarshal(req.Body, &got)).To(Succeed())
+			body, _ := json.Marshal(hostOpQueued{Queued: true, Files: []contract.MessageFileResult{{Name: "a.txt", State: contract.MessageFileSending}}})
+			out, _ := json.Marshal(hostOpReply{Body: body})
+			return out
+		}}
+		files := []connectors.OutboundFile{{Name: "a.txt", Key: "k", Size: 1}}
+		queued, res, err := addonRemoteOps{bus: q}.Post(context.Background(), "ann", hostops.ConversationMessage{Files: files})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(queued).To(BeTrue())
+		Expect(got.In.Files).To(Equal(files))
+		Expect(res).To(Equal([]contract.MessageFileResult{{Name: "a.txt", State: contract.MessageFileSending}}))
+		Expect(q.timeout).To(Equal(hostOpToolTimeout), "reading the copies takes longer than a plain post")
+	})
+
+	It("keeps an unknown outcome of the frontend unknown, so the owner leaves the copies", func() {
+		sent := hostops.UnknownOutcome("went, but is not in the conversation")
+		err := decodeHostOpError(*encodeHostOpError("conversation.post", sent))
+		Expect(err).To(MatchError(hostops.ErrOutcomeUnknown))
+		Expect(err).To(MatchError(hostops.ErrConflict))
+		Expect(err.Error()).To(Equal(sent.Error()))
+	})
+})

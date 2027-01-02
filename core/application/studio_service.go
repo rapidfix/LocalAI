@@ -130,6 +130,7 @@ func (a *Application) initStudioService() {
 		AddonRunPolicy:   a.addonRunPolicy,
 		AddonDelegations: a.addonDelegationsOrNil(),
 		AddonRunLimit:    a.applicationConfig.EffectiveChatsTriggerRunLimit,
+		AgentRunsAtOnce:  a.applicationConfig.EffectiveChatsAgentRunsAtOnce,
 		// Read at each turn, so the runtime setting applies at once.
 		SuggestionsDefault: func() bool { return !a.applicationConfig.DisableChatSuggestions },
 		StateDir:           stateDir,
@@ -268,19 +269,23 @@ func (a *Application) initStudioService() {
 	}
 	a.startStudioReaper(svc)
 	a.startStudioEgressPrune(svc)
+	// Before the return of a chat worker: its turns write handover jobs.
+	a.startStudioHandover(svc)
+	// Before the return of a chat worker: its turns write to connections.
+	a.startStudioConnectors(svc)
 	if a.applicationConfig.Distributed.ChatWorker {
 		// The hosts that start unattended runs keep their leader locks on the
 		// frontends; this process runs the turns they send (StartChatWorker).
 		xlog.Info("Chats: this is a chat worker; triggers, connectors and agent jobs start on the frontends")
 		return
 	}
-	a.startStudioConnectors(svc)
 	if a.ownsAddonsOnly() {
 		xlog.Info("Chats: this is the add-on owner; connectors, triggers, loops and agent jobs run on the frontends")
 	} else {
 		a.startStudioTriggers(svc)
 		a.startStudioLoops(svc)
 		a.startStudioJobs(svc)
+		a.driveStudioHandover()
 	}
 	a.prepareStudioConversion(svc)
 }
@@ -330,7 +335,12 @@ func (a *Application) startStudioReaper(svc *studio.Service) {
 	// The same tick resumes the interrupted turns that are due (see
 	// studio.Service.SweepResumes). The store's claim keeps two sweeps from
 	// starting one turn twice, and the lock keeps the work on one frontend.
+	// It also starts the runs that wait for a free place of an agent (runs at
+	// once), in case the end of a run on another frontend did not.
 	sweep := func() {
+		if _, err := svc.SweepWaitLine(ctx); err != nil {
+			xlog.Warn("Chats: could not start the runs that wait for an agent", "error", err)
+		}
 		n, err := svc.SweepResumes(ctx)
 		if err != nil {
 			xlog.Warn("Chats: could not resume interrupted turns", "error", err)
@@ -341,9 +351,7 @@ func (a *Application) startStudioReaper(svc *studio.Service) {
 	if a.authDB == nil {
 		// The JSON store settles its own claims when it loads, so nothing is
 		// left to reap; the turns it interrupted may still resume.
-		if a.applicationConfig.ChatsAutoResume {
-			a.everyStudioTick(ctx, sweep)
-		}
+		a.everyStudioTick(ctx, sweep)
 		return
 	}
 	step := func() { reap(); sweep() }

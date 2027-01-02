@@ -49,6 +49,7 @@ const (
 	hostOpAgentGoing   = "agent.going"
 	hostOpAgentName    = "agent.name"
 	hostOpAgentTools   = "agent.tools"
+	hostOpAgentLimit   = "agent.limit"
 	hostOpConvPlace    = "conversation.place"
 	hostOpConvPost     = "conversation.post"
 	hostOpToolCall     = "tool.call"
@@ -61,6 +62,7 @@ const (
 	hostOpKindWrites   = "tool_writes"
 	hostOpKindBad      = "bad_request"
 	hostOpKindChat     = "chat_refusal"
+	hostOpKindUnknown  = "outcome_unknown"
 	hostOpKindInternal = "internal"
 )
 
@@ -92,15 +94,22 @@ type hostOpIDs struct {
 	AgentID    string `json:"agent_id,omitempty"`
 	RunID      string `json:"run_id,omitempty"`
 	ChatID     string `json:"chat_id,omitempty"`
+	AddonID    string `json:"addon_id,omitempty"`
 }
 
 type hostOpPost struct {
 	In hostops.ConversationMessage `json:"in"`
 }
 
+type hostOpLimit struct {
+	Limit *contract.AgentLimit `json:"limit,omitempty"`
+}
+
 type hostOpName struct {
 	Name  string `json:"name"`
 	Found bool   `json:"found"`
+	// RunsAtOnce is the limit of runs at once set on the agent, zero for none.
+	RunsAtOnce int `json:"runs_at_once,omitempty"`
 }
 
 type hostOpCount struct {
@@ -109,6 +118,9 @@ type hostOpCount struct {
 
 type hostOpQueued struct {
 	Queued bool `json:"queued"`
+	// Files is what became of each file of the post, as the frontend that
+	// sends them says.
+	Files []contract.MessageFileResult `json:"files,omitempty"`
 }
 
 // errNoFrontend is what an add-on hears when no frontend takes the call.
@@ -132,6 +144,8 @@ type addonRemoteOps struct {
 
 var (
 	_ hostops.AgentRunner      = addonRemoteOps{}
+	_ hostops.AgentLimiter     = addonRemoteOps{}
+	_ hostops.AgentScoper      = addonRemoteOps{}
 	_ hostops.ConversationHost = addonRemoteOps{}
 )
 
@@ -168,7 +182,7 @@ func (r addonRemoteOps) call(ctx context.Context, op, owner string, budget time.
 		}
 		xlog.Warn("Add-on owner: a forwarded host operation got no answer", "op", op, "error", err)
 		if mutating {
-			return hostops.Refusal(errOutcomeUnknown)
+			return hostops.UnknownOutcome(errOutcomeUnknown)
 		}
 		return fmt.Errorf("forwarding %s to a frontend: %w", op, err)
 	}
@@ -211,6 +225,28 @@ func (r addonRemoteOps) AgentName(ctx context.Context, owner, agentID string) (s
 	return n.Name, n.Found, nil
 }
 
+// AgentRunsAtOnce is hostops.AgentLimiter: the limit of runs at once set on the
+// agent, read by the frontend with its name.
+func (r addonRemoteOps) AgentRunsAtOnce(ctx context.Context, owner, agentID string) (int, error) {
+	var n hostOpName
+	if err := r.call(ctx, hostOpAgentName, owner, hostOpShortTimeout, false, hostOpIDs{AgentID: agentID}, &n); err != nil {
+		return 0, err
+	}
+	return n.RunsAtOnce, nil
+}
+
+// AgentLimit is hostops.AgentScoper: the frontend reads the saved agent.
+func (r addonRemoteOps) AgentLimit(ctx context.Context, owner, agentID, addonID string) (*contract.AgentLimit, error) {
+	var out hostOpLimit
+	if err := r.call(ctx, hostOpAgentLimit, owner, hostOpShortTimeout, false, hostOpIDs{AgentID: agentID, AddonID: addonID}, &out); err != nil {
+		return nil, err
+	}
+	if !contract.ValidAgentLimit(out.Limit) {
+		return nil, contract.ErrAgentLimitInvalid
+	}
+	return out.Limit, nil
+}
+
 func (r addonRemoteOps) Going(ctx context.Context, owner, delegation string) (int, error) {
 	var c hostOpCount
 	err := r.call(ctx, hostOpAgentGoing, owner, hostOpShortTimeout, false, hostOpIDs{Delegation: delegation}, &c)
@@ -223,10 +259,15 @@ func (r addonRemoteOps) Place(ctx context.Context, owner, chatID string) (hostop
 	return p, err
 }
 
-func (r addonRemoteOps) Post(ctx context.Context, owner string, in hostops.ConversationMessage) (bool, error) {
+func (r addonRemoteOps) Post(ctx context.Context, owner string, in hostops.ConversationMessage) (bool, []contract.MessageFileResult, error) {
 	var q hostOpQueued
-	err := r.call(ctx, hostOpConvPost, owner, hostOpShortTimeout, true, hostOpPost{In: in}, &q)
-	return q.Queued, err
+	budget := hostOpShortTimeout
+	if len(in.Files) > 0 {
+		// The frontend reads each copy before it answers.
+		budget = hostOpToolTimeout
+	}
+	err := r.call(ctx, hostOpConvPost, owner, budget, true, hostOpPost{In: in}, &q)
+	return q.Queued, q.Files, err
 }
 
 // CallTool is DelegatedHost.CallTool.
@@ -248,6 +289,8 @@ func (r addonRemoteOps) Chat(ctx context.Context, owner string, body []byte) ([]
 // the same operation gives in a combined process.
 func decodeHostOpError(e hostOpError) error {
 	switch e.Kind {
+	case hostOpKindUnknown:
+		return hostops.UnknownOutcome(e.Message)
 	case hostOpKindRefusal:
 		return hostops.Refusal(e.Message)
 	case hostOpKindNotFound:
@@ -290,6 +333,8 @@ func encodeHostOpError(op string, err error) *hostOpError {
 		return &hostOpError{Kind: hostOpKindWrites}
 	case errors.Is(err, hostops.ErrBadRequest):
 		return &hostOpError{Kind: hostOpKindBad, Message: strings.TrimPrefix(err.Error(), hostops.ErrBadRequest.Error()+": ")}
+	case errors.Is(err, hostops.ErrOutcomeUnknown):
+		return &hostOpError{Kind: hostOpKindUnknown, Message: strings.TrimSuffix(err.Error(), " ("+hostops.ErrOutcomeUnknown.Error()+")")}
 	case errors.Is(err, hostops.ErrConflict):
 		return &hostOpError{Kind: hostOpKindRefusal, Message: err.Error()}
 	}
@@ -450,7 +495,17 @@ func (a *Application) serveAddonHostOp(ctx context.Context, data []byte) hostOpR
 	case hostOpAgentName:
 		if err = json.Unmarshal(req.Body, &ids); err == nil {
 			name, found, nerr := runner.AgentName(ctx, req.Owner, ids.AgentID)
-			out, err = hostOpName{Name: name, Found: found}, nerr
+			n := hostOpName{Name: name, Found: found}
+			if found && nerr == nil {
+				n.RunsAtOnce, _ = runner.AgentRunsAtOnce(ctx, req.Owner, ids.AgentID)
+			}
+			out, err = n, nerr
+		}
+	case hostOpAgentLimit:
+		if err = json.Unmarshal(req.Body, &ids); err == nil {
+			var lim *contract.AgentLimit
+			lim, err = runner.AgentLimit(ctx, req.Owner, ids.AgentID, ids.AddonID)
+			out = hostOpLimit{Limit: lim}
 		}
 	case hostOpAgentGoing:
 		if err = json.Unmarshal(req.Body, &ids); err == nil {
@@ -470,9 +525,9 @@ func (a *Application) serveAddonHostOp(ctx context.Context, data []byte) hostOpR
 			err = a.forwardedConversationsAllowed(ctx, req.Owner, in.In.AddonID)
 		}
 		if err == nil {
-			var queued bool
-			queued, err = convs.Post(ctx, req.Owner, in.In)
-			out = hostOpQueued{Queued: queued}
+			var q hostOpQueued
+			q.Queued, q.Files, err = convs.Post(ctx, req.Owner, in.In)
+			out = q
 		}
 	case hostOpToolCall:
 		var in hostops.ToolCall
